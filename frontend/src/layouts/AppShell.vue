@@ -1,5 +1,7 @@
 <template>
   <div class="app-shell">
+    <UpdateBanner />
+
     <aside class="sidebar">
       <div class="brand">
         <button
@@ -72,6 +74,7 @@ import {
   Share2,
 } from 'lucide-vue-next'
 
+import UpdateBanner from '@/layouts/UpdateBanner.vue'
 import { useModuleNav } from '@/shared/composables/useModuleNav'
 
 const { navItems } = useModuleNav()
