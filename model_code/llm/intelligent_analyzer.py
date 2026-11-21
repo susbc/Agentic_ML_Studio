@@ -13,7 +13,7 @@ from typing import Optional, Dict, Any, List, Union
 from pathlib import Path
 from datetime import datetime
 
-from model_code.analysis.registry import ensure_within_project, record_analysis
+from model_code.analysis.registry import analysis_reports_root, ensure_within_project, record_analysis
 from model_code.analysis.schemas import AnalysisResult, coerce_analysis_result
 
 # 配置日志
@@ -633,8 +633,9 @@ class IntelligentAnalyzer:
         Returns:
             保存的文件路径
         """
-        output_dir = ensure_within_project(Path(__file__).parent.parent / "analysis_reports")
-        output_dir.mkdir(exist_ok=True)
+        # 写路径派生自 ARTIFACT_ROOT（冻结态 = 用户数据目录；开发态默认值不变）
+        output_dir = ensure_within_project(analysis_reports_root())
+        output_dir.mkdir(parents=True, exist_ok=True)
         
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"{analysis_type}_{timestamp}.md"

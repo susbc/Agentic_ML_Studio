@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from uuid import uuid4
 
+from core.paths import ARTIFACT_ROOT
+
 from .schemas import AnalysisResult, json_default
 
 
@@ -18,18 +20,29 @@ def project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def analysis_reports_root() -> Path:
+    """分析报告默认根目录（写路径）。
+
+    派生自 ARTIFACT_ROOT：冻结态 = 用户数据目录（bundle 只读不可写）；
+    开发态未设 ML_ARTIFACT_ROOT 时 ARTIFACT_ROOT == PROJECT_ROOT，默认不变。
+    """
+    return ARTIFACT_ROOT / "model_code" / "analysis_reports"
+
+
 def default_registry_path() -> Path:
-    return project_root() / "model_code" / "analysis_reports" / "analysis_registry.jsonl"
+    return analysis_reports_root() / "analysis_registry.jsonl"
 
 
 def ensure_within_project(path: Path) -> Path:
+    """约束写路径只落在项目根或产物根（ARTIFACT_ROOT）之内。"""
     resolved = path.resolve()
-    root = project_root().resolve()
-    try:
-        resolved.relative_to(root)
-    except ValueError as exc:
-        raise ValueError(f"路径必须位于项目目录内：{resolved}") from exc
-    return resolved
+    for root in (project_root().resolve(), ARTIFACT_ROOT.resolve()):
+        try:
+            resolved.relative_to(root)
+            return resolved
+        except ValueError:
+            continue
+    raise ValueError(f"路径必须位于项目目录内：{resolved}")
 
 
 def scrub_sensitive(payload: Any) -> Any:

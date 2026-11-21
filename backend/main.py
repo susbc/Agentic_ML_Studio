@@ -202,8 +202,9 @@ async def api_key_auth(request: Request, call_next):
     return await call_next(request)
 
 
-# 挂载静态文件
-BACKEND_STATIC_PATH.mkdir(exist_ok=True)
+# 挂载静态文件（目录随包分发已存在；条件创建避免冻结态对只读 bundle 发起写操作）
+if not BACKEND_STATIC_PATH.exists():
+    BACKEND_STATIC_PATH.mkdir(exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(BACKEND_STATIC_PATH)), name="static")
 if frontend_assets_path():
     app.mount("/assets", StaticFiles(directory=str(frontend_assets_path())), name="frontend-assets")

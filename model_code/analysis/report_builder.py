@@ -6,12 +6,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
-from .registry import ensure_within_project, project_root, record_analysis
+from .registry import analysis_reports_root, ensure_within_project, record_analysis
 from .schemas import AnalysisResult, RiskItem, max_risk_level
 
 
 def default_report_dir() -> Path:
-    return project_root() / "model_code" / "analysis_reports"
+    # 写路径派生自 ARTIFACT_ROOT（冻结态 = 用户数据目录；开发态默认值不变）
+    return analysis_reports_root()
 
 
 def build_composite_report(

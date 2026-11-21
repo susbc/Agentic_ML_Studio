@@ -43,6 +43,7 @@ socksio==1.0.0
 
 # Tools
 python-dotenv==1.2.2
+platformdirs==4.14.8
 pydantic==2.13.4
 joblib==1.5.3
 apscheduler==3.11.2
