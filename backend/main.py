@@ -42,6 +42,7 @@ from backend.api.training import prune_training_runtime, recover_interrupted_tra
 from backend.storage.workflow_artifacts import iter_visible_workflow_artifacts
 from backend.scheduler import start_scheduler, stop_scheduler
 from core.paths import ARTIFACT_ROOT
+from core.version import APP_VERSION
 import os
 
 
@@ -137,7 +138,7 @@ app = FastAPI(
 - **防御性编程**: 列不存在自动跳过
 - **有状态执行**: fit_transform/transform 分离
     """,
-    version="3.0.0",
+    version=APP_VERSION,
     lifespan=lifespan
 )
 
@@ -236,7 +237,7 @@ async def health_check():
     return {
         "status": "healthy",
         "scheduler_running": scheduler.running,
-        "version": "3.0.0"
+        "version": APP_VERSION
     }
 
 
