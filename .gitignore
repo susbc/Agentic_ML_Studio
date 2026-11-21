@@ -66,5 +66,10 @@ build/
 dist/
 *.manifest
 
+# 桌面启动器运行时文件（开发态 `python launcher.py` 会生成在仓库根；
+# 冻结态生成于用户数据目录，不入仓库）
+launcher.lock
+launcher.port
+
 # 文档规划文件
 docs/superpowers/

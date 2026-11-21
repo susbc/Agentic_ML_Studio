@@ -1,21 +1,37 @@
 """桌面启动器（PyInstaller 打包入口，桌面打包计划 Task 7 / spec §5.2-§5.3）。
 
 职责与入口顺序（main()）：
-1. multiprocessing.freeze_support() —— 冻结态 multiprocessing 兼容入口，必须最先执行。
-2. intercept_frozen_spawn() —— Windows/macOS spawn 子进程以
-   `exe -c "<multiprocessing.spawn 引导代码>"` 拉起，冻结 exe 不支持 -c，
-   不拦截会重执行入口再开一份服务/浏览器（训练 joblib/sklearn 多进程必触发）。
+1. intercept_frozen_spawn() —— 冻结态子进程 spawn 拦截，必须最先执行（在
+   multiprocessing.freeze_support() 之前：PyInstaller 把 freeze_support 替换为
+   会对 `--multiprocessing-fork` 后所有参数做 arg.split('=') 的实现，Windows
+   joblib/loky 冻结 worker 的裸句柄参数会使其直接 ValueError 崩掉）。三种形态：
+   a) CPython multiprocessing spawn / loky resource_tracker：
+      `exe -c "<引导代码>"` —— 按 CPython 语义 exec；
+   b) joblib/loky POSIX worker（训练主路径，RandomForest/RandomizedSearchCV
+      n_jobs=-1 必触发）：`exe -m joblib.externals.loky.backend.popen_loky_posix
+      --process-name X --pipe N` —— PyInstaller 不识别 -m，须用 runpy 以
+      __main__ 语义执行该模块；
+   c) joblib/loky Windows 冻结 worker：`exe --multiprocessing-fork <裸管道句柄>`
+      —— 转 popen_loky_win32.main，父 PID 经 NtQueryInformationProcess 取回。
+   不拦截则子进程重执行 main()：抢锁失败→开浏览器→exit 0→父进程训练以
+   TerminatedWorkerError 失败（训练挂死/无限弹窗）。
+2. multiprocessing.freeze_support() —— CPython multiprocessing 冻结兼容入口
+   （Windows key=value 形态由 PyInstaller 替换实现接管）。
 3. prepare_environment() —— 冻结态：数据目录 = platformdirs.user_data_dir
    ("agentic-ml-studio")，设置 ML_ARTIFACT_ROOT / LLM_CONFIG_PATH /
    DATABASE_CONNECTIONS_PATH / DATABASE_CONFIG_SECRET_PATH / FRONTEND_DIST_PATH，
    建 config/logs/saved/output，首跑复制 LLM 配置模板并写 .env 模板（绝不含
    API_KEY），load_dotenv(DATA_DIR/.env)；开发态：原样返回 PROJECT_ROOT，
    不设任何 env（行为逐字不变）。
-4. 单实例锁 —— 已有实例：读锁文件端口直接开浏览器退出，绝不起第二份服务。
+4. 单实例锁 —— 已有实例：读端口文件（短暂轮询等待主实例写入）直接开浏览器
+   退出，绝不起第二份服务。
 5. find_free_port() —— 8000 起探测递增；host 仅绑 127.0.0.1。
-6. _start_server() —— env 就绪之后才 import backend.main（其模块级常量在
+6. write_port_to_lock() —— 端口立即写入独立端口文件 launcher.port 供二次实例
+   重定向（先于起服务：backend.main import 需数秒，期间双击也要能拿到端口；
+   端口绝不写在锁文件内——Windows msvcrt 字节范围锁会阻止其他进程读取被锁
+   字节，二次实例将读不到端口而错误回退 8000）。
+7. _start_server() —— env 就绪之后才 import backend.main（其模块级常量在
    import 期读取 env），uvicorn.Server 于后台线程 run()。
-7. write_port_to_lock() —— 端口写入锁文件供二次实例重定向。
 8. wait_for_health() —— 轮询 /health 至就绪（默认 90s，ML 库加载慢）。
 9. webbrowser.open(实际端口) —— LAUNCHER_NO_BROWSER=1 跳过（CI 冒烟用）。
 10. SIGINT/SIGTERM → server.should_exit=True → lifespan 优雅停机（含调度器）。
@@ -26,6 +42,7 @@ helper 与启动分离：单测只调 helper（tests/test_launcher.py），不�
 import logging
 import multiprocessing
 import os
+import runpy
 import shutil
 import signal
 import socket
@@ -51,9 +68,25 @@ DEFAULT_PORT = 8000
 _PORT_SCAN_ATTEMPTS = 100
 _HEALTH_TIMEOUT_SECONDS = 90.0
 _LOCK_FILENAME = "launcher.lock"
+# 端口写在独立文件（不与锁共用）：Windows msvcrt.locking 的字节范围锁会阻止
+# 其他进程【读取】被锁字节，端口若落在锁文件被锁区域内，二次实例读取将
+# PermissionError → 错误回退 DEFAULT_PORT，端口占用场景重定向彻底失效。
+_PORT_FILENAME = "launcher.port"
+# 二次实例等待主实例写入端口的轮询上限（主实例在获取锁后立即写端口，
+# 正常窗口仅毫秒级；超时回退 DEFAULT_PORT 保持旧行为）。
+_PORT_WAIT_TIMEOUT_SECONDS = 5.0
+
+# joblib vendored loky（训练主路径）与独立发行 loky 的 POSIX worker 引导模块：
+# 冻结态以 `exe -m <module> --process-name X --pipe N` 拉起，须用 runpy 接管。
+_LOKY_MAIN_MODULES = (
+    "joblib.externals.loky.backend.popen_loky_posix",
+    "loky.backend.popen_loky_posix",
+)
 
 # 模块级持有锁文件句柄：进程存活期间锁有效，进程退出（含崩溃）OS 自动释放。
 _lock_handle = None
+# 获锁后记录的端口文件路径（write_port_to_lock 写入目标）。
+_port_file: Optional[Path] = None
 
 
 def is_frozen() -> bool:
@@ -182,18 +215,24 @@ def find_free_port(start: int = DEFAULT_PORT, attempts: int = _PORT_SCAN_ATTEMPT
 
 
 def lock_path(data_dir: Path) -> Path:
-    """单实例锁文件路径（DATA_DIR 内，内容为当前服务端口）。"""
+    """单实例锁文件路径（DATA_DIR 内；仅用于 OS 字节锁，不承载数据）。"""
     return data_dir / _LOCK_FILENAME
+
+
+def port_path(data_dir: Path) -> Path:
+    """端口文件路径（DATA_DIR 内，内容为当前服务端口，任何进程可读）。"""
+    return data_dir / _PORT_FILENAME
 
 
 def acquire_single_instance_lock(data_dir: Path) -> bool:
     """OS 级文件锁实现单实例守卫；成功返回 True 并持有句柄至进程退出。
 
     POSIX 用 flock、Windows 用 msvcrt.locking——两者都在进程死亡（含崩溃）
-    时由 OS 自动释放，天然免疫陈旧锁。锁文件内写当前端口，供二次实例
-    直接打开已运行服务的 URL。
+    时由 OS 自动释放，天然免疫陈旧锁。锁文件不含数据（端口写独立的
+    launcher.port，见 port_path 注释）；获锁成功后立即清空上次运行残留的
+    端口文件，保证二次实例在本次启动窗口内只会读到「尚未就绪」而非陈旧端口。
     """
-    global _lock_handle
+    global _lock_handle, _port_file
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
         handle = open(lock_path(data_dir), "a+", encoding="utf-8")
@@ -213,41 +252,60 @@ def acquire_single_instance_lock(data_dir: Path) -> bool:
         handle.close()
         return False
     _lock_handle = handle  # 持有句柄：关闭即释放锁
+    _port_file = port_path(data_dir)
+    try:
+        _port_file.write_text("", encoding="utf-8")
+    except OSError as exc:
+        logger.warning("清空端口文件失败（忽略）: %s", exc)
     return True
 
 
 def release_single_instance_lock() -> None:
     """显式释放单实例锁（正常路径靠进程退出自动释放；测试/清理用）。"""
-    global _lock_handle
+    global _lock_handle, _port_file
     if _lock_handle is not None:
         try:
             _lock_handle.close()
         except OSError:
             pass
         _lock_handle = None
+    _port_file = None
 
 
 def write_port_to_lock(port: int) -> None:
-    """把实际服务端口写入锁文件（供二次实例重定向到已运行实例）。"""
-    if _lock_handle is None:
+    """把实际服务端口写入端口文件（供二次实例重定向到已运行实例）。
+
+    在 find_free_port() 之后、起服务之前调用：backend.main 的 import 需数秒，
+    端口先落盘可把二次实例读不到端口的窗口压到毫秒级。
+    """
+    if _lock_handle is None or _port_file is None:
         return
     try:
-        _lock_handle.seek(0)
-        _lock_handle.truncate()
-        _lock_handle.write(str(port))
-        _lock_handle.flush()
+        _port_file.write_text(str(port), encoding="utf-8")
     except OSError as exc:
-        logger.warning("写入锁文件端口失败（忽略）: %s", exc)
+        logger.warning("写入端口文件失败（忽略）: %s", exc)
 
 
 def read_port_from_lock(data_dir: Path) -> Optional[int]:
-    """读锁文件内端口（二次实例用）；缺失/非法 → None。"""
+    """读端口文件内端口（二次实例用）；缺失/空/非法/越界 → None。"""
     try:
-        raw = lock_path(data_dir).read_text(encoding="utf-8").strip()
+        raw = port_path(data_dir).read_text(encoding="utf-8").strip()
         port = int(raw)
     except (OSError, ValueError):
         return None
     return port if 1 <= port <= 65535 else None
+
+
+def wait_for_port_in_lock(
+    data_dir: Path, timeout: float = _PORT_WAIT_TIMEOUT_SECONDS
+) -> Optional[int]:
+    """轮询等待端口文件出现端口（主实例获锁后尚未写完的启动窗口）；超时 → None。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        port = read_port_from_lock(data_dir)
+        if port is not None or time.monotonic() >= deadline:
+            return port
+        time.sleep(0.1)
 
 
 def wait_for_health(port: int, timeout: float = _HEALTH_TIMEOUT_SECONDS) -> bool:
@@ -267,18 +325,40 @@ def wait_for_health(port: int, timeout: float = _HEALTH_TIMEOUT_SECONDS) -> bool
 
 
 def intercept_frozen_spawn() -> bool:
-    """冻结态拦截 multiprocessing 子进程调用（-c 引导代码）。
+    """冻结态拦截子进程 spawn 调用（三种命令行形态，见模块 docstring）。
 
-    CPython multiprocessing（spawn / resource_tracker）以
-    `sys.executable -B -S -I -c <code>` 拉起子进程；PyInstaller 冻结 exe 不
-    支持 -c 旗标，会重新执行入口——若不拦截，训练触发的 joblib/sklearn 多
-    进程子进程将再跑一遍 main()（多起服务、多开浏览器、无限弹窗）。此处按
-    CPython 语义执行 -c 代码并返回 True，调用方随即退出；开发态恒返回
-    False（行为逐字不变）。
+    若不拦截，冻结 exe 会忽略 -c/-m 旗标重新执行入口 main()——训练触发的
+    joblib/sklearn/loky 多进程子进程将再跑一遍启动流程（抢锁失败→开浏览器
+    →exit 0），父进程训练以 TerminatedWorkerError 失败（训练挂死/无限弹窗）。
+    命中任一形态则按其原生语义执行子进程引导并返回 True，调用方随即退出；
+    开发态恒返回 False（行为逐字不变）。
+
+    必须在 multiprocessing.freeze_support() 之前调用：PyInstaller 替换过的
+    freeze_support 对 `--multiprocessing-fork` 后的参数一律做 arg.split('=')，
+    Windows loky 冻结 worker 的裸句柄参数会使其 ValueError 崩掉。CPython
+    multiprocessing 的冻结形态（key=value）则放行（返回 False），仍由
+    freeze_support 接管。
     """
     if not is_frozen():
         return False
     argv = sys.argv[1:]
+    if not argv:
+        return False
+
+    # 形态 b：joblib/loky POSIX worker `exe -m <popen 模块> --process-name X --pipe N`
+    # （popen_loky_posix._launch 以 fork_exec 直接 exec 冻结 exe）
+    if argv[0] == "-m" and len(argv) >= 2 and argv[1] in _LOKY_MAIN_MODULES:
+        return _run_module_as_main(argv[1], argv[2:])
+
+    # 形态 c：joblib/loky Windows 冻结 worker `exe --multiprocessing-fork <裸句柄>`；
+    # key=value 形态属 CPython multiprocessing，放行给 freeze_support
+    if os.name == "nt" and argv[0] == "--multiprocessing-fork":
+        rest = argv[1:]
+        if rest and not any("=" in arg for arg in rest):
+            return _run_loky_win32_child(int(rest[0]))
+        return False
+
+    # 形态 a：CPython multiprocessing spawn / loky resource_tracker 的 -c 引导代码
     if "-c" not in argv:
         return False
     idx = argv.index("-c")
@@ -288,6 +368,77 @@ def intercept_frozen_spawn() -> bool:
     sys.argv = ["-c"] + argv[idx + 2:]
     exec(compile(code, "<string>", "exec"), {"__name__": "__main__"})
     return True
+
+
+def _run_module_as_main(module: str, rest_argv: list) -> bool:
+    """按 `python -m` 语义执行模块（runpy，run_name=__main__）。
+
+    loky popen 模块的 __main__ 块用 argparse 解析 sys.argv[1:]（--pipe/--
+    process-name），引导完成后自行 sys.exit——SystemExit 会穿透本函数直接
+    终止子进程（与原生 `python -m` 行为一致）。
+    """
+    sys.argv = [module, *rest_argv]
+    runpy.run_module(module, run_name="__main__", alter_sys=True)
+    return True
+
+
+def _run_loky_win32_child(pipe_handle: int) -> bool:
+    """Windows joblib/loky 冻结 worker：转 loky 官方引导入口 popen_loky_win32.main。
+
+    冻结形态命令行（popen_loky_win32.get_command_line）只传
+    `--multiprocessing-fork <管道句柄>`，不带 parent_pid；而该句柄不可继承
+    （CreatePipe 默认安全属性 + CreateProcess bInheritHandles=False），子进程
+    必须持父进程句柄跨进程 DuplicateHandle——父 PID 经
+    NtQueryInformationProcess 取回。main() 引导完成后自行 sys.exit。
+    """
+    from joblib.externals.loky.backend import popen_loky_win32
+
+    popen_loky_win32.main(pipe_handle=pipe_handle, parent_pid=_windows_parent_pid())
+    return True
+
+
+def _windows_parent_pid() -> Optional[int]:
+    """当前进程的父 PID（Windows NtQueryInformationProcess）；非 Windows/失败 → None。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _ProcessBasicInformation(ctypes.Structure):
+            _fields_ = [
+                ("Reserved1", ctypes.c_void_p),
+                ("PebBaseAddress", ctypes.c_void_p),
+                ("Reserved2", ctypes.c_void_p * 2),
+                ("UniqueProcessId", ctypes.c_void_p),
+                ("InheritedFromUniqueProcessId", ctypes.c_void_p),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        ntdll = ctypes.windll.ntdll
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        ntdll.NtQueryInformationProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.c_void_p,
+        ]
+        ntdll.NtQueryInformationProcess.restype = ctypes.c_long  # NTSTATUS
+        info = _ProcessBasicInformation()
+        status = ntdll.NtQueryInformationProcess(
+            kernel32.GetCurrentProcess(),
+            0,  # ProcessBasicInformation
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+            None,
+        )
+        if status != 0 or not info.InheritedFromUniqueProcessId:
+            return None
+        return int(info.InheritedFromUniqueProcessId)
+    except Exception as exc:  # 防御兜底：取不到父 PID 时 main 内 source_process=None
+        logger.debug("获取父进程 PID 失败: %s", exc)
+        return None
 
 
 def _start_server(port: int):
@@ -341,17 +492,21 @@ def _browser_disabled() -> bool:
 
 def main() -> None:
     """打包入口：spawn 拦截 → env 重定向 → 单实例锁 → 起服务 → 开浏览器。"""
-    multiprocessing.freeze_support()
     if intercept_frozen_spawn():
-        # multiprocessing 子进程：-c 载荷已按 CPython 语义执行完毕，直接返回
+        # 子进程 spawn（-c / loky -m / loky Windows 裸句柄）：引导载荷已按
+        # 原生语义执行完毕（正常在其内部 sys.exit），直接返回
         return
+    # 拦截之后才调 freeze_support：PyInstaller 的替换实现对 Windows loky
+    # 冻结 worker 的裸句柄参数会 ValueError（拦截已先行接管该形态），
+    # CPython multiprocessing 的 key=value 冻结形态仍由此接管。
+    multiprocessing.freeze_support()
 
     data_dir = prepare_environment()
     _setup_logging(data_dir)
     logger.info("数据目录就绪：%s", data_dir)
 
     if not acquire_single_instance_lock(data_dir):
-        existing_port = read_port_from_lock(data_dir)
+        existing_port = wait_for_port_in_lock(data_dir)
         url = f"http://{HOST}:{existing_port or DEFAULT_PORT}"
         logger.info("检测到已运行实例，直接打开浏览器：%s", url)
         print(f"Agentic ML Studio 已在运行，打开浏览器：{url}")
@@ -360,8 +515,9 @@ def main() -> None:
         return
 
     port = find_free_port()
-    server, thread = _start_server(port)
+    # 端口先落盘再起服务：backend.main import 需数秒，期间二次双击也能拿到端口
     write_port_to_lock(port)
+    server, thread = _start_server(port)
     logger.info("服务启动中：http://%s:%d", HOST, port)
 
     if wait_for_health(port):

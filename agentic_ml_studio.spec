@@ -17,10 +17,12 @@
   __init__.py），collect_submodules 不枚举它们，故按磁盘 .py 树生成点分名；
   外加 uvicorn loops/protocols 实现、SQLAlchemy MySQL/PostgreSQL 方言驱动、
   openpyxl/python-multipart 等惰性导入。
-- datas：frontend/dist（launcher 设 FRONTEND_DIST_PATH=bundle/frontend/dist）、
-  config/llm_providers.example.json（首跑复制进数据目录）、VERSION（core.version
-  冻结态读 _MEIPASS/VERSION）、backend/static（/static 挂载 + SPA 兜底 index）、
-  model_code/config/*.xlsx（core.paths PROJECT_ROOT 派生的只读 CONFIG_DIR）。
+- datas：launcher.py（loky 冻结 worker 引导要 runpy.run_path(__main__.__file__)，
+  源文件须落 _MEIPASS 根）、frontend/dist（launcher 设 FRONTEND_DIST_PATH=
+  bundle/frontend/dist）、config/llm_providers.example.json（首跑复制进数据
+  目录）、VERSION（core.version 冻结态读 _MEIPASS/VERSION）、backend/static
+  （/static 挂载 + SPA 兜底 index）、model_code/config/*.xlsx（core.paths
+  PROJECT_ROOT 派生的只读 CONFIG_DIR）。
 
 数据不落 bundle：冻结态 launcher.prepare_environment() 把 ML_ARTIFACT_ROOT /
 LLM_CONFIG_PATH / DATABASE_CONNECTIONS_PATH / DATABASE_CONFIG_SECRET_PATH 全部
@@ -55,15 +57,36 @@ _SUBMODULE_FILTERS = {
 }
 
 
-def _collect_all(pkg: str) -> None:
-    """整包收集：数据文件 + 原生库 + 全子模块 + dist-info metadata。
+def _default_submodule_filter(name: str) -> bool:
+    """通用过滤：排除各包内测试套件与 conftest 模块（review 发现项）。
 
-    注意：filter_submodules=None 会顶掉 collect_all 的默认可调用对象导致
-    TypeError，仅对登记了过滤器的包传该关键字。
+    sklearn/scipy/optuna 等随 collect_all 拖进约 1.8k 个 *.tests.* 测试模块
+    （运行时绝不 import，只撑大 PYZ）；scipy/conftest.py 甚至把 pytest_timeout
+    连带进包（pytest 本体是 excludes 项）。排除发生在 import 之前，安全。
     """
-    flt = _SUBMODULE_FILTERS.get(pkg)
-    kwargs = {"filter_submodules": flt} if flt is not None else {}
-    pkg_datas, pkg_binaries, pkg_hiddenimports = collect_all(pkg, **kwargs)
+    parts = name.split(".")
+    if "tests" in parts:
+        return False
+    return not any("conftest" in part for part in parts)
+
+
+def _submodule_filter(pkg: str):
+    """合成包专属过滤器与通用测试模块过滤器。"""
+    specific = _SUBMODULE_FILTERS.get(pkg)
+
+    def _filter(name: str) -> bool:
+        if not _default_submodule_filter(name):
+            return False
+        return specific(name) if specific is not None else True
+
+    return _filter
+
+
+def _collect_all(pkg: str) -> None:
+    """整包收集：数据文件 + 原生库 + 全子模块（已滤测试模块）+ dist-info metadata。"""
+    pkg_datas, pkg_binaries, pkg_hiddenimports = collect_all(
+        pkg, filter_submodules=_submodule_filter(pkg)
+    )
     datas.extend(pkg_datas)
     binaries.extend(pkg_binaries)
     hiddenimports.extend(pkg_hiddenimports)
@@ -190,8 +213,20 @@ hiddenimports += [
 # FastAPI File/Form 上传依赖 python-multipart（starlette 惰性导入）。
 hiddenimports += ["multipart", "python_multipart"]
 
+# tiktoken 运行时经 pkgutil.iter_modules 发现编码插件（cl100k_base 等定义在
+# tiktoken_ext.openai_public），Analysis 静态追踪不到；缺失会让冻结态
+# tiktoken.get_encoding/encoding_for_model 抛 PluginNotFound——langchain_core
+# 的 token 计数回退路径即依赖它（transformers 已排除，见 excludes 注释）。
+hiddenimports += ["tiktoken_ext.openai_public"]
+
 # --- 项目数据文件（落 bundle _internal/，launcher.resolve_bundle_dir 解析）---
 datas += [
+    # launcher.py 源文件必须真实存在于 _MEIPASS 根：冻结态 __main__.__file__ =
+    # _MEIPASS/launcher.py（PyInstaller 虚拟路径，磁盘无此文件），而训练触发的
+    # loky worker 引导（spawn.prepare → _fixup_main_from_path）会对它
+    # runpy.run_path——缺失则每个 worker FileNotFoundError 崩溃。文件带
+    # `if __name__ == "__main__"` 守卫，worker 内以 __mp_main__ 执行无副作用。
+    (str(PROJECT_ROOT / "launcher.py"), "."),
     # Vue 构建产物：launcher 设 FRONTEND_DIST_PATH=bundle/frontend/dist。
     (str(PROJECT_ROOT / "frontend" / "dist"), "frontend/dist"),
     # 首跑复制模板 → DATA_DIR/config/llm_providers.json（launcher.prepare_environment）。

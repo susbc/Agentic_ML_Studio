@@ -12,6 +12,9 @@ import tempfile
 _test_runtime = tempfile.TemporaryDirectory(prefix="automl-pytest-")
 os.environ["ML_ARTIFACT_ROOT"] = _test_runtime.name
 os.environ["ML_RUNTIME_STATE_DIR"] = str(Path(_test_runtime.name) / "saved" / "runtime_state")
+# 测试套件必须封闭（hermetic）：`with TestClient(app)` 会跑 lifespan →
+# start_update_checker()，默认开启时起后台线程向 api.github.com 发真实 HTTPS。
+os.environ["UPDATE_CHECK_ENABLED"] = "false"
 
 import pytest
 import pandas as pd
