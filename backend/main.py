@@ -37,11 +37,13 @@ from backend.api.overview import router as overview_router
 from backend.api.prediction_exports import router as prediction_exports_router
 from backend.api.training import router as training_router
 from backend.api.intent import router as intent_router
+from backend.api.update import router as update_router
 from backend.api.automl import prune_automl_runtime, recover_interrupted_automl_jobs
 from backend.api.training import prune_training_runtime, recover_interrupted_training_jobs
 from backend.storage.workflow_artifacts import iter_visible_workflow_artifacts
 from backend.scheduler import start_scheduler, stop_scheduler
 from core.paths import ARTIFACT_ROOT
+from core.update_checker import start_update_checker
 from core.version import APP_VERSION
 import os
 
@@ -105,7 +107,10 @@ async def lifespan(app: FastAPI):
     print("=" * 60)
     start_scheduler()
     print()
-    
+
+    # 桌面打包 §5.4：后台 GitHub Releases 更新检查（幂等，UPDATE_CHECK_ENABLED 可禁用）
+    start_update_checker()
+
     yield
     
     # 关闭后
@@ -215,6 +220,7 @@ app.include_router(prediction_exports_router)
 app.include_router(database_router)
 app.include_router(training_router)
 app.include_router(intent_router)
+app.include_router(update_router)
 
 
 @app.get("/")
