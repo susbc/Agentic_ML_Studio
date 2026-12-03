@@ -10,10 +10,14 @@
 
 import numpy as np
 import pandas as pd
-from sklearn.preprocessing import OrdinalEncoder, StandardScaler, MinMaxScaler, RobustScaler
+from pathlib import Path
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler, MinMaxScaler, RobustScaler
 from sklearn.base import BaseEstimator, TransformerMixin
 from typing import Dict, List, Optional, Tuple, Union
+import logging
 import warnings
+
+logger = logging.getLogger(__name__)
 
 warnings.filterwarnings('ignore')
 
@@ -264,7 +268,7 @@ def handle_dataframe_missing_values(data: pd.DataFrame, df_field: pd.DataFrame) 
         for f in fill_by_mode:
             mode_val = data[f].mode()
             if len(mode_val) > 0:
-                data[f].fillna(mode_val.iloc[0], inplace=True)
+                data[f] = data[f].fillna(mode_val.iloc[0])
         print(f"使用众数填充字段：{fill_by_mode}")
     
     if fill_by_value:
@@ -444,7 +448,16 @@ class ConfigDrivenPreprocessor(BaseEstimator, TransformerMixin):
         if self.enable_encoding:
             for field, encoder in self.encoders_.items():
                 if field in X.columns:
-                    X[field] = encoder.transform(X[[field]]).flatten()
+                    encoded = encoder.transform(X[[field]])
+                    if isinstance(encoder, OneHotEncoder):
+                        encoded_df = pd.DataFrame(
+                            encoded,
+                            columns=encoder.get_feature_names_out([field]),
+                            index=X.index,
+                        )
+                        X = pd.concat([X.drop(columns=[field]), encoded_df], axis=1)
+                    else:
+                        X[field] = encoded.flatten()
 
         return X
     
@@ -520,7 +533,15 @@ class ConfigDrivenPreprocessor(BaseEstimator, TransformerMixin):
             if field not in X.columns:
                 continue
             
-            if ecode_type != 'one-hot':  # one-hot 不需要 fit
+            if ecode_type == 'one-hot':
+                self.encoders_[field] = OneHotEncoder(
+                    handle_unknown='ignore',
+                    min_frequency=2,
+                    max_categories=100,
+                    sparse_output=False,
+                )
+                self.encoders_[field].fit(X[[field]])
+            else:
                 self.encoders_[field] = OrdinalEncoder(
                     handle_unknown='use_encoded_value',
                     unknown_value=-1,
@@ -561,3 +582,128 @@ class ConfigDrivenPreprocessor(BaseEstimator, TransformerMixin):
         instance.encoders_ = data['encoders_']
         instance.feature_names_in_ = data['feature_names_in_']
         return instance
+
+
+# ============================================================================
+# 数据文件读取与字段配置推断
+# ============================================================================
+# 这几个函数刻意不依赖 streamlit：无头的 FastAPI / 训练流水线也要能读文件、推断
+# 字段类型。web_app.utils.file_handler 从此处再导出，Streamlit 侧导入路径不变。
+
+def read_file_from_path(file_path: str) -> Optional[pd.DataFrame]:
+    """
+    从路径读取文件
+
+    Args:
+        file_path: 文件路径
+
+    Returns:
+        DataFrame 或 None
+    """
+    path = Path(file_path)
+
+    if not path.exists():
+        return None
+
+    try:
+        file_extension = path.suffix.lower()
+
+        if file_extension == '.csv':
+            for encoding in ['utf-8', 'gbk', 'gb2312', 'utf-8-sig']:
+                try:
+                    return pd.read_csv(path, encoding=encoding)
+                except UnicodeDecodeError:
+                    continue
+        elif file_extension in ['.xlsx', '.xls']:
+            return pd.read_excel(path, engine='openpyxl')
+        else:
+            return None
+
+    except Exception as e:
+        logger.error(f"读取文件失败：{str(e)}")
+        return None
+
+
+def infer_field_type(series: pd.Series) -> str:
+    """
+    根据数据内容推断字段类型
+
+    Args:
+        series: 数据列
+
+    Returns:
+        推断的类型 ('num', 'str', 'key', 'label')
+    """
+    # 字段名和唯一率优先识别 ID；纯数字 ID 不能先被误判成普通数值特征。
+    name = str(series.name or '').strip().lower()
+    unique_ratio = series.nunique(dropna=True) / max(int(series.notna().sum()), 1)
+    if unique_ratio > 0.9 and any(token in name for token in ('id', 'uuid', 'key', '编号', '序号')):
+        return "key"
+
+    # 检查是否全为数值
+    if pd.api.types.is_numeric_dtype(series):
+        return "num"
+
+    # 尝试转换为数值
+    try:
+        converted = pd.to_numeric(series, errors='coerce')
+        if converted.notna().mean() > 0.9:  # 90% 以上能转换
+            return "num"
+    except:
+        pass
+
+    # 检查是否为 ID 类（唯一值比例高）
+    if unique_ratio > 0.9:
+        return "key"
+
+    # 默认为字符串
+    return "str"
+
+
+def auto_generate_field_config(
+    df: pd.DataFrame,
+    label_col: str,
+    key_col: Optional[str] = None
+) -> pd.DataFrame:
+    """
+    根据 DataFrame 自动生成字段配置
+
+    使用 infer_field_type 自动推断字段类型，并设置合理的默认处理规则。
+
+    Args:
+        df: 输入 DataFrame
+        label_col: 目标变量列名
+        key_col: 可选，ID/键列名
+
+    Returns:
+        配置 DataFrame，包含 field_name, field_type, outlier_value,
+        missing_value, ecode_type, standardize_type 列
+    """
+    config_data = []
+
+    for col in df.columns:
+        if col == label_col:
+            field_type = "label"
+        elif col == key_col:
+            field_type = "key"
+        else:
+            field_type = infer_field_type(df[col])
+
+        # 缺失值处理默认规则
+        missing_value = np.nan
+        if df[col].isna().sum() > 0:
+            if field_type == 'num':
+                missing_value = 'mean'
+            else:
+                missing_value = 'mode'
+
+        config_data.append({
+            "field_name": col,
+            "field_type": field_type,
+            "outlier_value": np.nan,
+            "missing_value": missing_value,
+            "ecode_type": "one-hot" if field_type == "str" else np.nan,
+            "standardize_type": "z-score" if field_type == "num" else np.nan,
+        })
+
+    return pd.DataFrame(config_data)

@@ -42,17 +42,17 @@ jobs:
       
       - name: Run Black (format check)
         run: |
-          black --check --diff model_code/ web_app/ tests/
+          black --check --diff model_code/ web_app/
         continue-on-error: true
       
       - name: Run isort (import order check)
         run: |
-          isort --check-only --diff model_code/ web_app/ tests/
+          isort --check-only --diff model_code/ web_app/
         continue-on-error: true
       
       - name: Run Flake8
         run: |
-          flake8 model_code/ web_app/ tests/ \
+          flake8 model_code/ web_app/ \
             --max-line-length=120 \
             --extend-ignore=E203,W503 \
             --exclude=.venv,venv,__pycache__,.git

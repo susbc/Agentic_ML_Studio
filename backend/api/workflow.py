@@ -21,12 +21,12 @@ import json
 import uuid
 import joblib
 import asyncio
-import time
-import random
 import logging
 import re
+import threading
 import pandas as pd
 import numpy as np
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Dict, Any
 from fastapi import APIRouter, HTTPException, Query
@@ -38,11 +38,46 @@ from concurrent.futures import ThreadPoolExecutor
 import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
-from core.llm.agent_orchestrator import AgentOrchestrator, create_orchestrator
-from model_code.feature_executor import FeatureEngineeringExecutor
-from model_code.model_factory import ModelFactory
-from core.automl.automl_optimizer import AutoMLOptimizer
+from core.llm.agent_orchestrator import create_orchestrator
+from core.automl.automl_agent import AutoMLAgent, extract_data_features
+from core.automl.problem_spec import (
+    ProblemSpec,
+    ProblemSpecError,
+    ProblemType,
+    resolve_problem_spec,
+    validate_cv,
+    validate_train_test_split,
+)
+from core.automl.automl_optimizer import OptimizationCancelled
 from core.llm.agent_schemas import FeatureStrategy
+
+from backend.services.datasets import predict_with_artifact
+from backend.services.workflow_training import (
+    _agent_visible_eda,
+    _build_workflow_eda_summary,
+    _build_workflow_partition,
+    _coordinate_automl_config,
+    _partition_provenance_id,
+    _validate_workflow_partition,
+    _with_residual_categorical_encoding,
+    _workflow_dataset_fingerprint as _workflow_dataset_fingerprint,
+    WORKFLOW_HOLDOUT_SIZE,
+    WORKFLOW_SELECTION_SCHEMA_VERSION,
+    WorkflowTrainingContext,
+    fit_workflow_model,
+)
+from backend.storage.workflow_artifacts import (
+    artifact_transaction_lock,
+    commit_staged_workflow_artifact,
+    committed_completed_state,
+    iter_visible_workflow_artifact_paths,
+    reconcile_workflow_artifact_paths,
+    stage_workflow_artifact,
+    workflow_transaction_paths,
+    write_json_atomic,
+)
+
+from core.paths import ARTIFACT_ROOT as PROJECT_ROOT
 
 logger = logging.getLogger(__name__)
 
@@ -53,9 +88,172 @@ router = APIRouter(prefix="/api/workflow", tags=["Agentic AutoML Workflow"])
 # 线程池：专门用来跑阻塞的 ML 训练任务
 executor_pool = ThreadPoolExecutor(max_workers=4)
 
-TASK_ID_PATTERN = re.compile(r"^task_[a-f0-9]{8}$")
-OUTPUT_DIR = Path("output")
-SAVED_DIR = Path("saved")
+TASK_ID_PATTERN = re.compile(r"^task_(?:[a-f0-9]{8}|[a-f0-9]{32})$")
+# 基于项目根目录（而非 CWD），从任意目录启动服务都能定位同一份数据
+OUTPUT_DIR = PROJECT_ROOT / "output"
+SAVED_DIR = PROJECT_ROOT / "saved"
+WORKFLOW_PARTITION_FILENAME = "workflow_partition.json"
+
+
+class StaleWorkflowRun(RuntimeError):
+    """A superseded/cancelled run attempted to mutate shared task state."""
+
+
+@dataclass
+class WorkflowRunControl:
+    run_id: str
+    cancel_event: threading.Event
+    previous_completed_state: Optional[Dict[str, Any]] = None
+
+
+workflow_run_lock = threading.RLock()
+active_workflow_runs: Dict[str, WorkflowRunControl] = {}
+
+
+def _claim_workflow_run(task_id: str) -> WorkflowRunControl:
+    with workflow_run_lock:
+        _reconcile_task_artifact(task_id)
+        if task_id in active_workflow_runs:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "workflow_run_active",
+                    "field": "task_id",
+                    "message": "该任务已有训练运行，请等待其结束",
+                },
+            )
+        persisted = _read_workflow_state(task_id)
+        committed_state = committed_completed_state(persisted)
+        previous_completed_state = dict(committed_state) if committed_state else None
+        control = WorkflowRunControl(
+            uuid.uuid4().hex,
+            threading.Event(),
+            previous_completed_state,
+        )
+        active_workflow_runs[task_id] = control
+        return control
+
+
+def _require_current_run(task_id: str, run_id: str, *, allow_cancelled: bool = False) -> WorkflowRunControl:
+    with workflow_run_lock:
+        control = active_workflow_runs.get(task_id)
+        if control is None or control.run_id != run_id:
+            raise StaleWorkflowRun("工作流运行已失效")
+        if control.cancel_event.is_set() and not allow_cancelled:
+            raise OptimizationCancelled("工作流运行已取消")
+        return control
+
+
+def _write_run_state(
+    task_id: str, run_id: str, payload: Dict[str, Any], *, allow_cancelled: bool = False
+) -> None:
+    with workflow_run_lock:
+        control = _require_current_run(task_id, run_id, allow_cancelled=allow_cancelled)
+        state = {"run_id": run_id, **payload}
+        if control.previous_completed_state is not None and state.get("status") != "completed":
+            state["committed_artifact_state"] = control.previous_completed_state
+        _write_workflow_state(task_id, state)
+
+
+def _commit_completed_run(
+    task_id: str,
+    run_id: str,
+    artifact: Dict[str, Any],
+    artifact_path: Path,
+    completed_state: Dict[str, Any],
+) -> None:
+    """Publish artifact/state with a restart-recoverable terminal transaction."""
+    state_path = _safe_child_path(get_task_dir(task_id), WORKFLOW_STATE_FILENAME)
+    paths = workflow_transaction_paths(artifact_path, state_path, task_id, run_id)
+    try:
+        stage_workflow_artifact(paths, artifact)
+    except Exception:
+        paths.staged.unlink(missing_ok=True)
+        raise
+    try:
+        with workflow_run_lock, artifact_transaction_lock:
+            control = _require_current_run(task_id, run_id)
+            current_state = _read_workflow_state(task_id)
+            previous_completed_state = control.previous_completed_state
+            if (
+                previous_completed_state is None
+                and current_state is not None
+                and current_state.get("status") == "completed"
+            ):
+                previous_completed_state = dict(current_state)
+
+            def commit_state() -> None:
+                _write_workflow_state(task_id, {"run_id": run_id, **completed_state})
+                active_workflow_runs.pop(task_id, None)
+
+            commit_staged_workflow_artifact(
+                paths,
+                run_id,
+                previous_completed_state,
+                lambda: _require_current_run(task_id, run_id),
+                commit_state,
+            )
+    except Exception:
+        with artifact_transaction_lock:
+            _reconcile_task_artifact(task_id)
+        raise
+
+
+def _artifact_belongs_to_run(path: Path, run_id: str) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        artifact = joblib.load(path)
+    except Exception:
+        return False
+    return isinstance(artifact, dict) and artifact.get("run_id") == run_id
+
+
+def _finalize_unsuccessful_run(
+    task_id: str, run_id: str, payload: Dict[str, Any]
+) -> None:
+    """Persist a failed/cancelled terminal state and remove only this run's artifact."""
+    with workflow_run_lock:
+        control = _require_current_run(task_id, run_id, allow_cancelled=True)
+        artifact_path = get_saved_path(f"model_{validate_task_id(task_id)}.pkl")
+        if _artifact_belongs_to_run(artifact_path, run_id):
+            artifact_path.unlink()
+        state = {"run_id": run_id, **payload}
+        if control.previous_completed_state is not None:
+            state["committed_artifact_state"] = control.previous_completed_state
+        _write_workflow_state(task_id, state)
+        active_workflow_runs.pop(task_id, None)
+
+
+def _persist_completed_run_baseline(
+    task_id: str, run_id: str, baseline_data: Dict[str, Any], monitor: Any
+) -> bool:
+    """Publish a non-critical baseline only while this completed run remains latest."""
+    baseline_path = get_saved_path(f"baseline_{validate_task_id(task_id)}.json")
+    temporary = baseline_path.with_name(f".{baseline_path.name}.{run_id}.tmp")
+    try:
+        monitor.save_baseline(baseline_data, temporary)
+        with workflow_run_lock:
+            active = active_workflow_runs.get(task_id)
+            state = _read_workflow_state(task_id)
+            if (
+                (active is not None and active.run_id != run_id)
+                or not state
+                or state.get("run_id") != run_id
+                or state.get("status") != "completed"
+            ):
+                return False
+            os.replace(temporary, baseline_path)
+            return True
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _release_workflow_run(task_id: str, run_id: str) -> None:
+    with workflow_run_lock:
+        control = active_workflow_runs.get(task_id)
+        if control is not None and control.run_id == run_id:
+            active_workflow_runs.pop(task_id, None)
 
 
 def validate_task_id(task_id: str) -> str:
@@ -80,11 +278,164 @@ def get_task_dir(task_id: str) -> Path:
 def get_saved_path(filename: str) -> Path:
     return _safe_child_path(SAVED_DIR, filename)
 
+
+WORKFLOW_STATE_FILENAME = "workflow_state.json"
+
+
+def _write_workflow_state(task_id: str, payload: Dict[str, Any]) -> None:
+    """Atomically persist one task's restart-safe workflow status."""
+    task_dir = get_task_dir(task_id)
+    task_dir.mkdir(parents=True, exist_ok=True)
+    state_path = _safe_child_path(task_dir, WORKFLOW_STATE_FILENAME)
+    state = {"task_id": validate_task_id(task_id), **payload}
+    write_json_atomic(state_path, state)
+
+
+def _read_workflow_state(task_id: str) -> Optional[Dict[str, Any]]:
+    """Load persisted task state without relying on process-local runtime data."""
+    state_path = _safe_child_path(get_task_dir(task_id), WORKFLOW_STATE_FILENAME)
+    if not state_path.is_file():
+        return None
+    try:
+        with open(state_path, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+    except (OSError, ValueError) as exc:
+        logger.warning("读取工作流状态失败 task_id=%s error=%s", task_id, exc)
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def _reconcile_task_artifact(task_id: str) -> bool:
+    artifact_path = get_saved_path(f"model_{validate_task_id(task_id)}.pkl")
+    state_path = _safe_child_path(get_task_dir(task_id), WORKFLOW_STATE_FILENAME)
+    return reconcile_workflow_artifact_paths(artifact_path, state_path, task_id)
+
+
+def _write_workflow_json(path: Path, payload: Dict[str, Any]) -> None:
+    """Atomically persist workflow metadata alongside the immutable raw frame."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _load_or_create_workflow_partition(
+    task_dir: Path,
+    frame: pd.DataFrame,
+    target_col: str,
+    problem_type: Optional[str] = "auto",
+) -> tuple[Dict[str, Any], pd.DataFrame, pd.DataFrame]:
+    """Create the immutable train/holdout assignment before EDA or Agent selection."""
+    partition_path = task_dir / WORKFLOW_PARTITION_FILENAME
+    if partition_path.is_file():
+        partition = json.loads(partition_path.read_text(encoding="utf-8"))
+        if not isinstance(partition, dict):
+            raise ValueError("工作流数据分区元数据无效")
+        train_positions, holdout_positions = _validate_workflow_partition(
+            partition, frame, target_col, problem_type
+        )
+    else:
+        partition = _build_workflow_partition(frame, target_col, problem_type)
+        train_positions = partition["train_positions"]
+        holdout_positions = partition["holdout_positions"]
+        _write_workflow_json(partition_path, partition)
+    return partition, frame.iloc[train_positions].copy(), frame.iloc[holdout_positions].copy()
+
+
+def _strategy_document(
+    strategy: FeatureStrategy, partition: Dict[str, Any], eda_report_text: str
+) -> Dict[str, Any]:
+    return {
+        "schema_version": WORKFLOW_SELECTION_SCHEMA_VERSION,
+        "dataset_fingerprint": partition["dataset_fingerprint"],
+        "provenance_id": partition["provenance_id"],
+        "requested_type": partition["requested_type"],
+        "resolved_type": partition["resolved_type"],
+        "split_semantics": partition["split_semantics"],
+        "eda_report_text": eda_report_text,
+        "strategy": strategy.model_dump(),
+    }
+
+
+def _load_provenanced_strategy(
+    strategy_path: Path, partition: Dict[str, Any]
+) -> tuple[FeatureStrategy, Dict[str, Any]]:
+    try:
+        document = json.loads(strategy_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise _workflow_detail(
+            422, "workflow_strategy_invalid", "feature_strategy", "工作流特征策略无效"
+        ) from exc
+    if not isinstance(document, dict) or document.get("schema_version") != WORKFLOW_SELECTION_SCHEMA_VERSION:
+        raise _workflow_detail(
+            422,
+            "workflow_strategy_provenance_required",
+            "feature_strategy",
+            "工作流特征策略缺少可信来源，请重新运行特征生成",
+        )
+    if any(
+        document.get(field) != partition.get(field)
+        for field in (
+            "dataset_fingerprint",
+            "provenance_id",
+            "requested_type",
+            "resolved_type",
+            "split_semantics",
+        )
+    ):
+        raise _workflow_detail(
+            422,
+            "workflow_strategy_provenance_mismatch",
+            "feature_strategy",
+            "工作流特征策略与数据分区来源不一致，请重新运行特征生成",
+        )
+    try:
+        strategy = FeatureStrategy.model_validate(document.get("strategy"))
+    except Exception as exc:
+        raise _workflow_detail(
+            422, "workflow_strategy_invalid", "feature_strategy", "工作流特征策略无效"
+        ) from exc
+    return strategy, document
+
+
+def _persist_workflow_selection(
+    task_dir: Path,
+    partition: Dict[str, Any],
+    eda_summary: Dict[str, Any],
+    strategy: FeatureStrategy,
+    eda_report_text: str,
+) -> None:
+    """Publish a matching selection generation; provenance rejects any interrupted mix."""
+    _write_workflow_json(task_dir / WORKFLOW_PARTITION_FILENAME, partition)
+    _write_workflow_json(task_dir / "eda_summary.json", eda_summary)
+    _write_workflow_json(
+        task_dir / "feature_strategy.json",
+        _strategy_document(strategy, partition, eda_report_text),
+    )
+
 # 初始化 LLM 编排器 (从环境变量读取 API Key)
 orchestrator = create_orchestrator(
     model_name="qwen-plus",
     max_retries=3
 )
+
+
+def recommend_automl_config(data_features: Dict[str, Any], scenario: str) -> Dict[str, Any]:
+    """Return an Agent recommendation, with an offline-safe deterministic fallback."""
+    try:
+        return orchestrator.run_automl_agent(
+            json.dumps(data_features, ensure_ascii=False), scenario
+        ).model_dump()
+    except Exception:
+        logger.exception("AutoML Agent 调用失败，使用任务感知规则配置")
+        return AutoMLAgent().generate_config(data_features, scenario)
+
 
 # ==================== 请求体定义 ====================
 
@@ -98,12 +449,6 @@ class FeatureGenerationRequest(BaseModel):
     """步骤 2：特征策略生成请求"""
     task_id: str = Field(..., description="任务 ID (从步骤 1 获取)")
     eda_report_text: str = Field("", description="可选：用户补充的业务先验知识")
-
-
-class TrainRequest(BaseModel):
-    """步骤 3：训练请求"""
-    task_id: str = Field(..., description="任务 ID")
-    n_trials: int = Field(30, description="Optuna Trial 次数", ge=10, le=100)
 
 
 class PredictRequest(BaseModel):
@@ -146,8 +491,11 @@ async def retrieve_data(req: DataRetrievalRequest):
         """
         
         # 2. DataRetrieval_Agent 生成 SQL
+        # LLM 调用是同步阻塞的，移出事件循环线程，避免卡住所有并发请求
         logger.info("调用 DataRetrieval_Agent 生成 SQL...")
-        sql_result = orchestrator.run_data_retrieval_agent(graph_schema, req.user_query)
+        sql_result = await asyncio.to_thread(
+            orchestrator.run_data_retrieval_agent, graph_schema, req.user_query
+        )
         
         if not sql_result.is_executable:
             return {
@@ -167,52 +515,35 @@ async def retrieve_data(req: DataRetrievalRequest):
         # db.disconnect()
         # =====================================================================
 
-        # 模拟数据
-        np.random.seed(42)
+        # 模拟数据（局部 RNG：np.random.seed 会改写进程级全局状态，污染并发请求）
+        rng = np.random.default_rng(42)
         n_samples = 1000
         df = pd.DataFrame({
             'order_id': range(n_samples),
-            'driver_id': np.random.randint(1, 100, n_samples),
-            'order_fee': np.random.uniform(10, 500, n_samples),
-            'age': np.random.randint(20, 60, n_samples),
-            'city_code': np.random.choice(['北京', '上海', '广州', '深圳'], n_samples),
-            'is_fraud': np.random.randint(0, 2, n_samples)
+            'driver_id': rng.integers(1, 100, n_samples),
+            'order_fee': rng.uniform(10, 500, n_samples),
+            'age': rng.integers(20, 60, n_samples),
+            'city_code': rng.choice(['北京', '上海', '广州', '深圳'], n_samples),
+            'is_fraud': rng.integers(0, 2, n_samples)
         })
         
         logger.info(f"数据提取完成：{df.shape}")
         
-        # 4. 统计学压缩计算 (生成 eda_summary)
-        eda_summary = {
-            "rows": len(df),
-            "columns": len(df.columns),
-            "target": req.target_col,
-            "features": {}
-        }
-        
-        for col in df.columns:
-            col_data = df[col]
-            feature_stats = {
-                "type": str(col_data.dtype),
-                "null_rate": float(col_data.isnull().mean()),
-                "unique_values": int(col_data.nunique())
-            }
-            
-            if col_data.dtype in ['int64', 'float64']:
-                feature_stats["mean"] = float(col_data.mean())
-                feature_stats["std"] = float(col_data.std())
-            
-            eda_summary["features"][col] = feature_stats
-        
-        # 5. 落盘保存中间结果
+        # 4. 先持久化原始数据与不可变 train/holdout assignment，再计算任何 Agent 可见统计。
         task_dir = get_task_dir(task_id)
         task_dir.mkdir(parents=True, exist_ok=True)
-        
-        # 保存原始数据
         df.to_parquet(task_dir / "raw_data.parquet", index=False)
-        
-        # 保存 eda_summary
-        with open(task_dir / "eda_summary.json", "w", encoding='utf-8') as f:
-            json.dump(eda_summary, f, indent=2, ensure_ascii=False)
+        partition, train_frame, _ = _load_or_create_workflow_partition(
+            task_dir, df, req.target_col, problem_type=None
+        )
+        eda_summary = _build_workflow_eda_summary(
+            train_frame,
+            req.target_col,
+            partition=partition,
+            source_rows=len(df),
+            user_query=req.user_query,
+        )
+        _write_workflow_json(task_dir / "eda_summary.json", eda_summary)
         
         # 保存 SQL
         with open(task_dir / "query.sql", "w", encoding='utf-8') as f:
@@ -229,9 +560,13 @@ async def retrieve_data(req: DataRetrievalRequest):
             "data_shape": list(df.shape)
         }
         
-    except Exception as e:
-        logger.error(f"步骤 1 失败：{e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("步骤 1 数据提取失败")
+        raise HTTPException(
+            status_code=500, detail="数据提取失败，请检查查询配置后重试"
+        ) from exc
 
 
 # ==================== 步骤 2: 特征策略生成 ====================
@@ -258,121 +593,319 @@ async def generate_features(req: FeatureGenerationRequest):
             raise HTTPException(status_code=404, detail=f"未找到任务 {req.task_id} 的 eda_summary")
         
         with open(eda_summary_path, "r", encoding='utf-8') as f:
-            eda_summary_json = f.read()
+            previous_summary = json.load(f)
+        if not isinstance(previous_summary, dict):
+            raise ValueError("工作流 EDA 摘要无效")
+        target_col = previous_summary.get("target", "is_fraud")
+        data_path = task_dir / "raw_data.parquet"
+        frame = pd.read_parquet(data_path)
+        try:
+            desired_partition = _build_workflow_partition(frame, target_col, "auto")
+        except ProblemSpecError:
+            # Step 2 precedes the user's final override.  A neutral split keeps a
+            # valid numeric-string regression override reachable without applying
+            # an incompatible auto-classification split validation first.
+            desired_partition = _build_workflow_partition(frame, target_col, None)
+        partition_path = task_dir / WORKFLOW_PARTITION_FILENAME
+        partition: Dict[str, Any]
+        if partition_path.is_file():
+            try:
+                loaded_partition = json.loads(partition_path.read_text(encoding="utf-8"))
+                if not isinstance(loaded_partition, dict):
+                    raise ValueError("工作流数据分区元数据无效")
+                _validate_workflow_partition(loaded_partition, frame, target_col)
+                same_semantics = all(
+                    loaded_partition.get(field) == desired_partition.get(field)
+                    for field in ("requested_type", "resolved_type", "split_semantics")
+                )
+                partition = loaded_partition if same_semantics else desired_partition
+            except (OSError, ValueError, KeyError):
+                partition = desired_partition
+        else:
+            partition = desired_partition
+        train_frame = frame.iloc[partition["train_positions"]].copy()
+        eda_summary = _build_workflow_eda_summary(
+            train_frame,
+            target_col,
+            partition=partition,
+            source_rows=len(frame),
+            user_query=previous_summary.get("user_query"),
+        )
+        eda_summary_json = json.dumps(_agent_visible_eda(eda_summary), ensure_ascii=False)
         
         # 2. Feature_Agent 生成策略
+        # LLM 调用是同步阻塞的，移出事件循环线程
         logger.info("调用 Feature_Agent 生成策略...")
-        strategy_obj = orchestrator.run_feature_agent(
+        strategy_obj = await asyncio.to_thread(
+            orchestrator.run_feature_agent,
             eda_summary_json,
-            req.eda_report_text
+            req.eda_report_text,
         )
         
         logger.info(f"策略生成完成：{len(strategy_obj.actions)} 个动作")
         
-        # 3. 落盘保存策略
-        with open(task_dir / "feature_strategy.json", "w", encoding='utf-8') as f:
-            json.dump(strategy_obj.dict(), f, indent=2, ensure_ascii=False)
+        # 3. 作为同一 provenance generation 落盘，Step 3 不接受裸 legacy 策略。
+        _persist_workflow_selection(
+            task_dir, partition, eda_summary, strategy_obj, req.eda_report_text
+        )
         
         return {
             "status": "success",
             "task_id": req.task_id,
-            "strategy": strategy_obj.dict(),
+            "strategy": strategy_obj.model_dump(),
             "actions_count": len(strategy_obj.actions)
         }
         
-    except Exception as e:
-        logger.error(f"步骤 2 失败：{e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("步骤 2 特征策略生成失败 task_id=%s", req.task_id)
+        raise HTTPException(
+            status_code=500, detail="特征策略生成失败，请检查任务配置后重试"
+        ) from exc
 
 
 # ==================== 步骤 3: 训练 + SSE 推送 ====================
 
+
+def _workflow_detail(status_code: int, code: str, field: str, message: str) -> HTTPException:
+    return HTTPException(
+        status_code=status_code,
+        detail={"code": code, "field": field, "message": message},
+    )
+
+
+def _prepare_workflow_training(
+    task_id: str, problem_type: str, cv_folds: int
+) -> WorkflowTrainingContext:
+    """Resolve target semantics, holdout, and exact CV feasibility before SSE."""
+    task_dir = get_task_dir(task_id)
+    data_path = task_dir / "raw_data.parquet"
+    if not data_path.is_file():
+        raise _workflow_detail(404, "workflow_data_missing", "task_id", "工作流原始数据不存在")
+    strategy_path = task_dir / "feature_strategy.json"
+    if not strategy_path.is_file():
+        raise _workflow_detail(404, "workflow_strategy_missing", "task_id", "工作流特征策略不存在")
+
+    try:
+        frame = pd.read_parquet(data_path)
+    except Exception as exc:
+        logger.exception("读取工作流数据失败 task_id=%s", task_id)
+        raise _workflow_detail(400, "workflow_data_invalid", "task_id", "工作流原始数据无法读取") from exc
+    eda_summary: Dict[str, Any] = {}
+    eda_path = task_dir / "eda_summary.json"
+    if eda_path.is_file():
+        try:
+            loaded = json.loads(eda_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                eda_summary = loaded
+        except (OSError, ValueError) as exc:
+            logger.exception("读取工作流 EDA 摘要失败 task_id=%s", task_id)
+            raise _workflow_detail(422, "workflow_eda_invalid", "task_id", "工作流 EDA 摘要无效") from exc
+    target_col = eda_summary.get("target", "is_fraud")
+    if not isinstance(target_col, str) or target_col not in frame.columns:
+        raise _workflow_detail(422, "target_not_found", "target_col", "目标列不存在")
+
+    try:
+        # Resolve the explicit override before any type-specific partition
+        # validation.  In particular, finite numeric strings remain a valid
+        # regression target even though native-dtype auto inference is multiclass.
+        valid_target = frame.loc[frame[target_col].notna(), target_col]
+        spec = resolve_problem_spec(valid_target, target_col, problem_type)
+        validate_train_test_split(spec, valid_target, WORKFLOW_HOLDOUT_SIZE)
+    except ProblemSpecError as exc:
+        raise HTTPException(status_code=422, detail=exc.as_detail()) from exc
+
+    partition_path = task_dir / WORKFLOW_PARTITION_FILENAME
+    if not partition_path.is_file():
+        # A pre-round-2 task has no way to prove which rows informed its strategy.
+        raise _workflow_detail(
+            422,
+            "workflow_strategy_provenance_required",
+            "feature_strategy",
+            "工作流特征策略缺少可信来源，请重新运行特征生成",
+        )
+    try:
+        current_partition = json.loads(partition_path.read_text(encoding="utf-8"))
+        if not isinstance(current_partition, dict):
+            raise ValueError("工作流数据分区元数据无效")
+        current_train_positions, current_holdout_positions = _validate_workflow_partition(
+            current_partition, frame, target_col
+        )
+    except (OSError, ValueError, KeyError, ProblemSpecError) as exc:
+        logger.exception("读取工作流数据分区失败 task_id=%s", task_id)
+        raise _workflow_detail(
+            422,
+            "workflow_partition_provenance_mismatch",
+            "task_id",
+            "工作流原始数据与分区来源不一致，请重新运行特征生成",
+        ) from exc
+
+    strategy, strategy_document = _load_provenanced_strategy(
+        strategy_path, current_partition
+    )
+    if (
+        eda_summary.get("schema_version") != WORKFLOW_SELECTION_SCHEMA_VERSION
+        or eda_summary.get("dataset_fingerprint") != current_partition["dataset_fingerprint"]
+        or eda_summary.get("provenance_id") != current_partition["provenance_id"]
+    ):
+        raise _workflow_detail(
+            422,
+            "workflow_eda_provenance_mismatch",
+            "task_id",
+            "工作流 EDA 与数据分区来源不一致，请重新运行特征生成",
+        )
+
+    desired_partition = _build_workflow_partition(frame, target_col, problem_type)
+    desired_semantics_match = all(
+        current_partition.get(field) == desired_partition.get(field)
+        for field in ("requested_type", "resolved_type", "split_semantics", "stratified")
+    )
+    if not desired_semantics_match:
+        desired_train = frame.iloc[desired_partition["train_positions"]].copy()
+        desired_eda = _build_workflow_eda_summary(
+            desired_train,
+            target_col,
+            partition=desired_partition,
+            source_rows=len(frame),
+            user_query=eda_summary.get("user_query"),
+        )
+        if desired_partition["train_positions"] != current_train_positions:
+            try:
+                strategy = orchestrator.run_feature_agent(
+                    json.dumps(_agent_visible_eda(desired_eda), ensure_ascii=False),
+                    str(strategy_document.get("eda_report_text") or ""),
+                )
+            except Exception as exc:
+                logger.exception("按最终任务语义重新生成特征策略失败 task_id=%s", task_id)
+                raise _workflow_detail(
+                    422,
+                    "workflow_strategy_regeneration_failed",
+                    "feature_strategy",
+                    "最终任务类型需要重新生成特征策略，请重试",
+                ) from exc
+        _persist_workflow_selection(
+            task_dir,
+            desired_partition,
+            desired_eda,
+            strategy,
+            str(strategy_document.get("eda_report_text") or ""),
+        )
+        current_partition = desired_partition
+        eda_summary = desired_eda
+        current_train_positions = desired_partition["train_positions"]
+        current_holdout_positions = desired_partition["holdout_positions"]
+
+    train_frame = frame.iloc[current_train_positions].copy()
+    holdout_frame = frame.iloc[current_holdout_positions].copy()
+
+    X_train = train_frame.drop(columns=[target_col])
+    X_holdout = holdout_frame.drop(columns=[target_col])
+    if X_train.shape[1] == 0:
+        raise _workflow_detail(422, "features_missing", "target_col", "未找到可训练特征列")
+    y_train = train_frame[target_col]
+    y_holdout = holdout_frame[target_col]
+    try:
+        validate_cv(spec, y_train, cv_folds)
+    except ProblemSpecError as exc:
+        raise HTTPException(status_code=422, detail=exc.as_detail()) from exc
+
+    user_query = eda_summary.get("user_query")
+    eda_summary = _build_workflow_eda_summary(
+        train_frame,
+        target_col,
+        partition=current_partition,
+        source_rows=len(frame),
+        user_query=user_query,
+    )
+    _write_workflow_json(eda_path, eda_summary)
+    execution_strategy = _with_residual_categorical_encoding(train_frame, target_col, strategy)
+    return WorkflowTrainingContext(
+        target_col=target_col,
+        execution_strategy=execution_strategy,
+        eda_summary=eda_summary,
+        spec=spec,
+        X_train=X_train,
+        X_holdout=X_holdout,
+        y_train=y_train,
+        y_holdout=y_holdout,
+        train_frame=train_frame,
+        cv_folds=cv_folds,
+    )
+
+
+def _safe_workflow_error(exc: Exception) -> str:
+    logger.error("工作流训练失败 error_type=%s", type(exc).__name__, exc_info=True)
+    return "模型训练失败，请检查配置后重试"
+
 @router.get("/step3_train_stream")
 async def train_stream(
     task_id: str = Query(..., description="任务 ID"),
+    problem_type: str = Query("auto", description="任务类型：auto/分类/回归"),
     n_trials: int = Query(30, description="Optuna Trial 次数", ge=10, le=100),
     cv_folds: int = Query(5, description="交叉验证折数", ge=3, le=10)
 ):
-    """
-    步骤 3：数据清洗 + AutoML 调参 + SSE 实时推送
-
-    注意：SSE 必须是 GET 请求，参数通过 Query 传递
-
-    流程:
-    1. 加载前置数据
-    2. FeatureEngineeringExecutor.fit_transform
-    3. AutoMLOptimizer 贝叶斯寻优
-    4. SSE 实时推送 Trial 进度
-    5. 持久化打包 (模型 + 执行器)
-    """
+    """预检并启动一个 task 独占、holdout-safe 的训练运行。"""
+    # 预检包含 parquet 读取与可能的 LLM 策略重生成，均为同步阻塞调用，
+    # 整体移出事件循环线程
+    context = await asyncio.to_thread(
+        _prepare_workflow_training, task_id, problem_type, cv_folds
+    )
+    control = _claim_workflow_run(task_id)
+    run_id = control.run_id
     queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
+    completion_payload: Dict[str, Any] = {}
+    problem_spec = context.spec.to_dict()
+    state_metadata: Dict[str, Any] = {
+        "requested_type": problem_type,
+        "problem_spec": problem_spec,
+        "cv_folds": cv_folds,
+    }
+
+    try:
+        _write_run_state(task_id, run_id, {"status": "running", **state_metadata})
+    except Exception:
+        _release_workflow_run(task_id, run_id)
+        raise
     
     def background_training_task():
-        """后台训练任务 (在线程池中运行)"""
+        """Run model selection on training rows and evaluate once on holdout."""
         try:
-            logger.info(f"任务 {task_id}: 开始训练...")
-
-            # 1. 加载前置数据
-            task_dir = get_task_dir(task_id)
-            data_path = task_dir / "raw_data.parquet"
-            if not os.path.exists(data_path):
-                raise FileNotFoundError(f"未找到数据文件：{data_path}")
-
-            df_raw = pd.read_parquet(data_path)
-            logger.info(f"数据加载完成：{df_raw.shape}")
-
-            # 加载特征策略
-            strategy_path = task_dir / "feature_strategy.json"
-            if not os.path.exists(strategy_path):
-                raise FileNotFoundError(f"未找到策略文件：{strategy_path}")
-
-            with open(strategy_path, "r", encoding='utf-8') as f:
-                strategy_json = f.read()
-
-            strategy_obj = FeatureStrategy.parse_raw(strategy_json)
-            logger.info(f"策略加载完成：{len(strategy_obj.actions)} 个动作")
-
-            # 加载 eda_summary 获取目标变量列名
-            eda_path = task_dir / "eda_summary.json"
-            target_col = "is_fraud"  # 默认值
-            if os.path.exists(eda_path):
-                with open(eda_path, "r", encoding='utf-8') as f:
-                    eda_summary = json.load(f)
-                    target_col = eda_summary.get("target", "is_fraud")
-
-            # 2. 执行特征工程 (fit_transform)
-            feature_executor = FeatureEngineeringExecutor(target_col=target_col)
-            df_clean = feature_executor.fit_transform(df_raw, strategy_obj)
-            logger.info(f"特征工程完成：{df_clean.shape}")
-
-            # 检查目标变量是否在清洗后的数据中
-            if target_col not in df_clean.columns:
-                raise ValueError(f"目标变量 '{target_col}' 不在清洗后的数据中")
-
-            # 准备训练数据
-            X = df_clean.drop(columns=[target_col])
-            y = df_clean[target_col]
-
-            # 3. AutoML 配置
-            optuna_config = {
-                "task_type": "binary_classification",
-                "optimization_metric": "roc_auc",
-                "candidate_models": ModelFactory.get_supported_algorithms(),
-                "n_trials": n_trials,
-                "search_spaces": {
-                    "lightgbm": {
-                        "learning_rate": {"type": "loguniform", "low": 0.01, "high": 0.2},
-                        "num_leaves": {"type": "int", "low": 15, "high": 127},
-                        "n_estimators": {"type": "int", "low": 100, "high": 500}
-                    },
-                    "catboost": {
-                        "depth": {"type": "int", "low": 4, "high": 10},
-                        "l2_leaf_reg": {"type": "int", "low": 1, "high": 10},
-                        "n_estimators": {"type": "int", "low": 100, "high": 500}
-                    }
+            logger.info(
+                "任务 %s: 开始训练 run_id=%s requested_type=%s cv_folds=%s",
+                task_id,
+                run_id,
+                problem_type,
+                cv_folds,
+            )
+            _require_current_run(task_id, run_id)
+            spec = context.spec
+            data_features = extract_data_features(context.train_frame, context.target_col)
+            data_features["task_type"] = spec.resolved_type.value
+            scenario = context.eda_summary.get("user_query", "通用机器学习建模")
+            suggested_config = recommend_automl_config(data_features, scenario)
+            optuna_config, suggested_type, agent_corrections = _coordinate_automl_config(
+                suggested_config, spec, n_trials
+            )
+            state_metadata.update(
+                {
+                    "problem_spec": problem_spec,
+                    "suggested_type": suggested_type,
+                    "agent_corrections": agent_corrections,
+                    "best_metric": optuna_config["optimization_metric"],
                 }
-            }
+            )
+            _write_run_state(task_id, run_id, {"status": "running", **state_metadata})
+            logger.info(
+                "任务 %s: resolved_type=%s suggested_type=%s metric=%s candidates=%s corrections=%s",
+                task_id,
+                spec.resolved_type.value,
+                suggested_type,
+                optuna_config["optimization_metric"],
+                optuna_config["candidate_models"],
+                agent_corrections,
+            )
 
             # 4. SSE 回调函数 (适配 AutoMLOptimizer.optimize() 的返回值)
             import optuna
@@ -380,82 +913,135 @@ async def train_stream(
             def sse_callback(study: optuna.Study, trial: optuna.Trial):
                 """Optuna Trial 结束时的回调，推送 SSE"""
                 if trial.state.is_finished():
+                    _require_current_run(task_id, run_id)
+                    try:
+                        current_best = float(study.best_value)
+                    except ValueError:
+                        current_best = None
                     payload = {
                         "status": "RUNNING",
                         "trial": trial.number,
+                        "metric": optuna_config["optimization_metric"],
                         "value": float(trial.value) if trial.value is not None else None,
-                        "best_value": float(study.best_value) if study.best_value is not None else None,
-                        "params": trial.params
+                        "best_value": current_best,
+                        "best_metric": optuna_config["optimization_metric"],
+                        "params": trial.params,
+                        "problem_spec": problem_spec,
+                        "suggested_type": suggested_type,
+                        "agent_corrections": agent_corrections,
+                        "run_id": run_id,
+                        "cv_folds": cv_folds,
                     }
                     try:
                         asyncio.run_coroutine_threadsafe(queue.put(payload), loop)
                     except Exception as e:
                         logger.error(f"推送 SSE 数据失败：{e}")
 
-            # 5. 启动 Optuna 寻优 (真实训练)
-            optimizer = AutoMLOptimizer(X, y, optuna_config, cv_splits=max(3, cv_folds), n_jobs=-1)
-
-            # 运行优化并获取最佳模型
-            best_value = 0.5
-            best_model = None
-            study = None
-
-            try:
-                study, best_model = optimizer.optimize(n_trials=n_trials, show_progress=False)
-                if study and study.best_value is not None:
-                    best_value = float(study.best_value)
-
-                # 为每个 Trial 生成 SSE 推送 (从历史记录中回放)
-                if study:
-                    for trial in study.trials:
-                        if trial.state.is_finished():
-                            payload = {
-                                "status": "RUNNING",
-                                "trial": trial.number,
-                                "value": float(trial.value) if trial.value is not None else None,
-                                "best_value": float(study.best_value) if study.best_value is not None else None,
-                                "params": trial.params
-                            }
-                            asyncio.run_coroutine_threadsafe(queue.put(payload), loop)
-            except Exception as e:
-                logger.error(f"Optuna 优化失败：{e}")
-                raise
-
-            # 6. 持久化打包 (模型 + 执行器 + 最佳模型)
-            SAVED_DIR.mkdir(exist_ok=True)
+            artifact = fit_workflow_model(
+                context,
+                run_id=run_id,
+                optuna_config=optuna_config,
+                suggested_type=suggested_type,
+                agent_corrections=agent_corrections,
+                cancel_event=control.cancel_event,
+                on_trial=sse_callback,
+            )
+            _require_current_run(task_id, run_id)
             artifact_path = get_saved_path(f"model_{validate_task_id(task_id)}.pkl")
-
-            joblib.dump({
-                "feature_executor": feature_executor,
-                "model": best_model,
-                "config": optuna_config,
+            best_metric = artifact["best_metric"]
+            best_value = artifact["best_value"]
+            metrics = artifact["metrics"]
+            metrics_evaluation = artifact["metrics_evaluation"]
+            selected_algorithm = artifact["selected_algorithm"]
+            feature_executor = artifact["feature_executor"]
+            completed_state = {
+                "status": "completed",
+                **state_metadata,
+                "best_metric": best_metric,
                 "best_value": best_value,
-                "feature_columns": list(X.columns)
-            }, artifact_path)
+                "metrics": metrics,
+                "metrics_evaluation": metrics_evaluation,
+                "selected_algorithm": selected_algorithm,
+                "cv_folds": cv_folds,
+            }
+            done_payload = {
+                "status": "DONE",
+                "metric": best_metric,
+                "value": best_value,
+                "problem_spec": problem_spec,
+                "suggested_type": suggested_type,
+                "agent_corrections": agent_corrections,
+                "best_metric": best_metric,
+                "best_value": best_value,
+                "metrics": metrics,
+                "metrics_evaluation": metrics_evaluation,
+                "selected_algorithm": selected_algorithm,
+                "run_id": run_id,
+                "cv_folds": cv_folds,
+            }
+            _commit_completed_run(
+                task_id, run_id, artifact, artifact_path, completed_state
+            )
+            logger.info("模型已保存 task_id=%s run_id=%s", task_id, run_id)
+            logger.info(
+                "workflow_training_completed task_id=%s resolved_type=%s "
+                "selected_algorithm=%s metric=%s",
+                task_id,
+                spec.resolved_type.value,
+                selected_algorithm,
+                best_metric,
+            )
+            completion_payload.update(done_payload)
 
-            logger.info(f"模型已保存：{artifact_path}")
-
-            # 7. 保存基线数据 (用于 MLOps PSI 漂移检测)
+            # 基线只使用生产模型实际拟合的 train 行；holdout 不进入拟合状态。
             try:
                 from model_code.mlops_monitor import DataDriftMonitor
 
                 monitor = DataDriftMonitor()
-                baseline_data = monitor.extract_baseline(df_clean, features=list(X.columns))
+                transformed_train = feature_executor.transform(context.X_train)
+                baseline_data = monitor.extract_baseline(
+                    transformed_train, features=list(transformed_train.columns)
+                )
 
-                baseline_path = get_saved_path(f"baseline_{validate_task_id(task_id)}.json")
-                monitor.save_baseline(baseline_data, baseline_path)
-                logger.info(f"基线数据已保存：{baseline_path}")
+                if _persist_completed_run_baseline(
+                    task_id, run_id, baseline_data, monitor
+                ):
+                    logger.info("基线数据已保存 task_id=%s run_id=%s", task_id, run_id)
+                else:
+                    logger.info("跳过失效运行基线 task_id=%s run_id=%s", task_id, run_id)
             except Exception as e:
-                logger.warning(f"保存基线数据失败：{e}，MLOps 监控将无法工作")
+                logger.warning("保存基线数据失败 task_id=%s error_type=%s", task_id, type(e).__name__)
 
+        except StaleWorkflowRun:
+            logger.warning("忽略失效工作流运行 task_id=%s run_id=%s", task_id, run_id)
+        except OptimizationCancelled:
+            canonical_error = "训练已取消"
+            try:
+                _finalize_unsuccessful_run(
+                    task_id,
+                    run_id,
+                    {"status": "cancelled", **state_metadata, "error": canonical_error},
+                )
+                asyncio.run_coroutine_threadsafe(
+                    queue.put({"status": "CANCELLED", "error": canonical_error, "run_id": run_id}), loop
+                )
+            except StaleWorkflowRun:
+                pass
         except Exception as e:
-            logger.error(f"训练失败：{e}")
-            asyncio.run_coroutine_threadsafe(
-                queue.put({"status": "ERROR", "msg": str(e)}),
-                loop
-            )
+            canonical_error = _safe_workflow_error(e)
+            try:
+                _finalize_unsuccessful_run(
+                    task_id,
+                    run_id,
+                    {"status": "failed", **state_metadata, "error": canonical_error},
+                )
+                asyncio.run_coroutine_threadsafe(
+                    queue.put({"status": "ERROR", "error": canonical_error, "run_id": run_id}), loop
+                )
+            except StaleWorkflowRun:
+                logger.warning("失效运行未写失败状态 task_id=%s run_id=%s", task_id, run_id)
         finally:
-            # 发送结束信号
+            _release_workflow_run(task_id, run_id)
             asyncio.run_coroutine_threadsafe(queue.put(None), loop)
     
     # 将阻塞的训练任务扔进线程池
@@ -473,7 +1059,8 @@ async def train_stream(
                 data = await asyncio.wait_for(queue.get(), timeout=60)
 
                 if data is None:
-                    yield f"data: {json.dumps({'status': 'DONE'})}\n\n"
+                    if completion_payload:
+                        yield f"data: {json.dumps(completion_payload, ensure_ascii=False)}\n\n"
                     break
 
                 yield f"data: {json.dumps(data)}\n\n"
@@ -496,6 +1083,27 @@ async def train_stream(
     )
 
 
+@router.post("/task/{task_id}/run/{run_id}/cancel")
+async def cancel_workflow_run(task_id: str, run_id: str):
+    validate_task_id(task_id)
+    _reconcile_task_artifact(task_id)
+    with workflow_run_lock:
+        control = active_workflow_runs.get(task_id)
+        if control is not None and control.run_id == run_id:
+            control.cancel_event.set()
+            status = "cancelling"
+        else:
+            persisted = _read_workflow_state(task_id)
+            if (
+                not persisted
+                or persisted.get("run_id") != run_id
+                or persisted.get("status") not in {"completed", "cancelled", "failed"}
+            ):
+                raise HTTPException(status_code=404, detail="未找到活动训练运行")
+            status = persisted["status"]
+    return {"task_id": task_id, "run_id": run_id, "status": status}
+
+
 # ==================== 步骤 4: 线上预测 ====================
 
 @router.post("/predict")
@@ -516,63 +1124,49 @@ async def predict_online(req: PredictRequest):
         # 1. 加载持久化的神器包
         model_version = validate_task_id(req.model_version)
         artifact_path = get_saved_path(f"model_{model_version}.pkl")
-        if not os.path.exists(artifact_path):
-            raise HTTPException(
-                status_code=404,
-                detail=f"模型未找到：{model_version}，请先训练模型"
-            )
-        
-        artifact = joblib.load(artifact_path)
-        feature_executor = artifact["feature_executor"]
+        with artifact_transaction_lock:
+            if not _reconcile_task_artifact(model_version) or not os.path.exists(artifact_path):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"模型未找到：{model_version}，请先训练模型"
+                )
+            artifact = joblib.load(artifact_path)
         model = artifact.get("model")  # mock 模式下为 None
-        feature_columns = artifact.get("feature_columns", [])
-        
+
         logger.info(f"加载模型：{model_version}")
-        
-        # 2. 将前端 JSON 转为 DataFrame
-        df_infer = pd.DataFrame([req.features])
-        logger.info(f"输入数据：{df_infer.shape}")
-        
-        # 3. 严格使用训练时的状态进行特征清洗 (transform, NOT fit_transform)
-        if feature_executor.is_fitted():
-            df_clean = feature_executor.transform(df_infer)
-            logger.info(f"特征清洗完成：{df_clean.shape}")
-        else:
-            df_clean = df_infer
 
-        # 确保特征列顺序一致
-        if feature_columns:
-            # 补齐缺失列 (填充 0)
-            for col in feature_columns:
-                if col not in df_clean.columns:
-                    df_clean[col] = 0
-            # 按训练时的顺序重排列
-            df_clean = df_clean[feature_columns]
-
-        # 4. 预测
+        # 2. mock 模式保留模拟预测
         if model is None:
             logger.warning("模型未加载，使用模拟预测结果")
-            pred = [0.85]
-            prob = 0.85
-        else:
-            # 真实模型预测
-            pred = model.predict(df_clean)
-            if hasattr(model, 'predict_proba'):
-                prob = float(model.predict_proba(df_clean)[0][1])
-            else:
-                prob = float(pred[0]) if hasattr(pred, '__len__') else float(pred)
-        
+            return {
+                "status": "success",
+                "model_version": model_version,
+                "prediction": 0.85,
+                "probability": 0.85,
+                "input_features": req.features
+            }
+
+        # 3. 共享推理：executor 仅 transform（绝不重新 fit）、无二次 get_dummies、
+        #    标签反变换为原始标签、概率为预测类别的概率
+        result = predict_with_artifact(artifact, [req.features])[0]
+
         return {
             "status": "success",
             "model_version": model_version,
-            "prediction": float(pred[0]),
-            "probability": float(prob),
+            "prediction": result["prediction"],
+            "probability": result["probability"],
+            "encoded_prediction": result["encoded_prediction"],
+            "diagnostics": result["diagnostics"],
             "input_features": req.features
         }
-        
-    except Exception as e:
-        logger.error(f"预测失败：{e}")
-        raise HTTPException(status_code=500, detail=str(e))
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("工作流预测失败 model_version=%s", req.model_version)
+        raise HTTPException(
+            status_code=500, detail="模型预测失败，请检查输入后重试"
+        ) from exc
 
 
 # ==================== 辅助接口 ====================
@@ -585,32 +1179,62 @@ async def get_task_status(task_id: str):
     if not os.path.exists(task_dir):
         return {"status": "not_found", "task_id": task_id}
 
-    files = os.listdir(task_dir)
+    with artifact_transaction_lock:
+        artifact_visible = _reconcile_task_artifact(task_id)
+        files = os.listdir(task_dir)
 
-    status = {
-        "task_id": task_id,
-        "status": "in_progress",
-        "files": files
-    }
+        status = {
+            "task_id": task_id,
+            "status": "in_progress",
+            "files": files
+        }
+        persisted_state = _read_workflow_state(task_id)
+        if persisted_state:
+            status.update(
+                {
+                    key: value
+                    for key, value in persisted_state.items()
+                    if key not in {"task_id", "files", "committed_artifact_state", "agent_pipeline_result"}
+                }
+            )
 
-    if "raw_data.parquet" in files:
-        status["step1"] = "done"
-    if "feature_strategy.json" in files:
-        status["step2"] = "done"
+        if "raw_data.parquet" in files:
+            status["step1"] = "done"
+        if "feature_strategy.json" in files:
+            status["step2"] = "done"
+        if status["status"] == "completed":
+            status["step3"] = "done"
 
-    model_path = get_saved_path(f"model_{validate_task_id(task_id)}.pkl")
-    if model_path.exists():
-        status["step3"] = "done"
-        status["status"] = "completed"
+        model_path = get_saved_path(f"model_{validate_task_id(task_id)}.pkl")
+        can_restore_from_artifact = persisted_state is None or status["status"] == "completed"
+        if artifact_visible and model_path.exists() and can_restore_from_artifact:
+            status["step3"] = "done"
+            status["status"] = "completed"
 
-        # 加载模型获取最佳 AUC
-        try:
-            import joblib
-            artifact = joblib.load(model_path)
-            status["best_auc"] = artifact.get("best_value", 0)
-            status["feature_columns"] = artifact.get("feature_columns", [])
-        except Exception as e:
-            logger.warning(f"读取模型状态失败：{e}")
+            # 加载模型获取通用指标和持久化任务语义。
+            try:
+                artifact = joblib.load(model_path)
+                status["best_metric"] = artifact.get("best_metric") or artifact.get("config", {}).get(
+                    "optimization_metric", "roc_auc"
+                )
+                status["best_value"] = artifact.get("best_value", 0)
+                status["feature_columns"] = artifact.get("feature_columns", [])
+                for field in (
+                    "problem_spec",
+                    "suggested_type",
+                    "agent_corrections",
+                    "metrics",
+                    "metrics_evaluation",
+                ):
+                    if field in artifact:
+                        status[field] = artifact[field]
+
+                # 只有没有 schema-v3 任务元数据的旧分类产物保留 best_auc。
+                schema_version = artifact.get("artifact_schema_version", 0)
+                if int(schema_version) < 3 and artifact.get("problem_type") != "regression":
+                    status["best_auc"] = artifact.get("best_value", 0)
+            except Exception as e:
+                logger.warning("读取模型状态失败：%s", e)
 
     return status
 
@@ -628,12 +1252,11 @@ async def get_feature_importance(task_id: str):
     """
     model_path = get_saved_path(f"model_{validate_task_id(task_id)}.pkl")
 
-    if not os.path.exists(model_path):
-        return []
-
     try:
-        import joblib
-        artifact = joblib.load(model_path)
+        with artifact_transaction_lock:
+            if not _reconcile_task_artifact(task_id) or not os.path.exists(model_path):
+                return []
+            artifact = joblib.load(model_path)
         model = artifact.get("model")
         feature_columns = artifact.get("feature_columns", [])
 
@@ -671,16 +1294,15 @@ async def list_models():
         return {"models": []}
 
     models = []
-    for f in os.listdir(SAVED_DIR):
-        if f.startswith("model_task_") and f.endswith(".pkl"):
-            task_id = f.replace("model_", "").replace(".pkl", "")
-            try:
-                validate_task_id(task_id)
-                models.append({
-                    "task_id": task_id,
-                    "model_path": str(get_saved_path(f))
-                })
-            except HTTPException:
-                logger.warning(f"跳过无效模型文件名：{f}")
+    for path in iter_visible_workflow_artifact_paths(SAVED_DIR, OUTPUT_DIR):
+        task_id = path.name.replace("model_", "").replace(".pkl", "")
+        try:
+            validate_task_id(task_id)
+            models.append({
+                "task_id": task_id,
+                "model_path": str(path),
+            })
+        except HTTPException:
+            logger.warning("跳过无效模型文件名：%s", path.name)
 
     return {"models": models}

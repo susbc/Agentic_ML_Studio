@@ -16,6 +16,7 @@ ENV/
 # IDE
 .vscode/
 .idea/
+.worktrees/
 *.swp
 *.swo
 
@@ -37,6 +38,9 @@ generated_data/
 
 # 覆盖率
 .coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
 
 # 模型文件 / 训练产物
 *.joblib
@@ -47,6 +51,25 @@ output/
 
 # 敏感配置
 config/saved_connections.json
+config/.db_config_secret
+config/llm_providers.json
+
+# MLOps 运行时配置（巡检源绑定 / PSI 阈值，属本机状态）
+config/mlops_online_sources.json
+config/mlops_settings.json
+
+# 运行时生成的分析报告
+model_code/analysis_reports/
+
+# PyInstaller 构建产物（scripts/build_desktop.sh）
+build/
+dist/
+*.manifest
+
+# 桌面启动器运行时文件（开发态 `python launcher.py` 会生成在仓库根；
+# 冻结态生成于用户数据目录，不入仓库）
+launcher.lock
+launcher.port
 
 # 文档规划文件
 docs/superpowers/

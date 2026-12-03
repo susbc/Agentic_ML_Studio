@@ -12,18 +12,19 @@ from pathlib import Path
 import os
 from typing import Optional
 
+from core.paths import PROJECT_ROOT, ARTIFACT_ROOT
+
 
 # ============================================================================
 # 基础路径配置
 # ============================================================================
 
-# 项目根目录
-PROJECT_ROOT = Path(__file__).parent.parent
-
-# 输入输出目录
-INPUT_DIR = PROJECT_ROOT / "input_data"
-OUTPUT_DIR = PROJECT_ROOT / "output"
-MODEL_DIR = PROJECT_ROOT / "model_code" / "saved"
+# 输入输出目录。可写目录一律派生自 ARTIFACT_ROOT（冻结态 = 用户数据目录；
+# 开发态未设 ML_ARTIFACT_ROOT 时 ARTIFACT_ROOT == PROJECT_ROOT，默认值不变）。
+# CONFIG_DIR 是随代码分发的静态资源目录（只读），保持在 PROJECT_ROOT 下。
+INPUT_DIR = ARTIFACT_ROOT / "input_data"
+OUTPUT_DIR = ARTIFACT_ROOT / "output"
+MODEL_DIR = ARTIFACT_ROOT / "model_code" / "saved"
 CONFIG_DIR = PROJECT_ROOT / "model_code" / "config"
 
 # 确保目录存在
@@ -100,8 +101,8 @@ PREDICT_PREFIX = os.getenv("ML_PREDICT_PREFIX", "predict_res")
 # 日志级别
 LOG_LEVEL = os.getenv("ML_LOG_LEVEL", "INFO")
 
-# 日志目录
-LOG_DIR = PROJECT_ROOT / "logs"
+# 日志目录（可写：派生自 ARTIFACT_ROOT，开发态默认值不变）
+LOG_DIR = ARTIFACT_ROOT / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 

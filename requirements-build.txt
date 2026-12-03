@@ -1,0 +1,7 @@
+# 构建期依赖（桌面打包计划 Task 7/8）——仅打包/CI 构建安装，不属于运行时
+# 依赖，勿并入 requirements.txt。
+# 安装：.venv/bin/python -m pip install -r requirements-build.txt
+# hooks-contrib 为月度 rev，不 pin 会让 CI 解析未验证组合；升级任一 pin 须
+# 重建 PyInstaller 产物并重跑 frozen 冒烟清单复证。
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10

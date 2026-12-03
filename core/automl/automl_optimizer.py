@@ -14,7 +14,13 @@ from typing import Dict, Any, Optional, Tuple, List
 import logging
 import numpy as np
 
+from core.automl.problem_spec import METRIC_DIRECTION
+
 logger = logging.getLogger(__name__)
+
+
+class OptimizationCancelled(RuntimeError):
+    """Raised when an owning workflow explicitly cancels optimization."""
 
 
 class AutoMLOptimizer:
@@ -32,7 +38,8 @@ class AutoMLOptimizer:
     """
     
     def __init__(self, X, y, agent_config: Dict[str, Any],
-                 cv_splits: int = 5, n_jobs: int = -1):
+                 cv_splits: int = 5, n_jobs: int = -1,
+                 feature_transformer=None, cancel_event=None):
         """
         初始化优化器
 
@@ -55,15 +62,18 @@ class AutoMLOptimizer:
         # 保存特征名称 (用于特征重要性输出)
         if hasattr(X, 'columns') and hasattr(X, 'values'):
             self.feature_names = list(X.columns)
-            self.X = X.values
+            self.X = X.copy()
         else:
             self.X = X
             self.feature_names = [f"feature_{i}" for i in range(X.shape[1])]
 
         self.y = y if not hasattr(y, 'values') else y.values
         self.config = agent_config
+        self._conditional_params = self._conditional_parameter_names()
         self.cv_splits = cv_splits
         self.n_jobs = n_jobs
+        self.feature_transformer = feature_transformer
+        self.cancel_event = cancel_event
 
         # 优化指标
         self.metric = agent_config.get("optimization_metric", "roc_auc")
@@ -77,7 +87,33 @@ class AutoMLOptimizer:
 
         logger.info(f"AutoMLOptimizer 初始化完成：{len(self.X):,} 样本 × {len(self.feature_names)} 特征")
         logger.info(f"优化目标：{self.metric}, 候选模型：{agent_config.get('candidate_models', [])}")
-    
+
+    def _conditional_parameter_names(self) -> set[str]:
+        """Identify parameters whose Optuna distributions need separate names per estimator."""
+        from optuna.distributions import CategoricalDistribution
+
+        distributions: dict[str, str | CategoricalDistribution] = {}
+        conditional: set[str] = set()
+        search_spaces = self.config.get("search_spaces", {})
+        for model_name in self.config.get("candidate_models", ["lightgbm"]):
+            for param_name, rules in search_spaces.get(model_name, {}).items():
+                if not isinstance(rules, dict):
+                    continue
+                rule_type = rules.get("type", "int")
+                if rule_type == "categorical":
+                    try:
+                        distribution = CategoricalDistribution(rules.get("choices", []))
+                    except (TypeError, ValueError):
+                        continue  # The trial handles malformed rules as before.
+                elif rule_type in ("int", "float", "loguniform"):
+                    # Optuna permits changing numeric bounds, but requires the same type and log setting.
+                    distribution = rule_type
+                else:
+                    continue
+                if distributions.setdefault(param_name, distribution) != distribution:
+                    conditional.add(param_name)
+        return conditional
+
     def _build_model(self, trial, model_name: str):
         """
         根据 Agent 给定的搜索空间，动态组装模型参数
@@ -95,147 +131,68 @@ class AutoMLOptimizer:
         # 动态解析 Optuna 的 suggest 方法
         for param_name, rules in space.items():
             param_type = rules.get("type", "int")
+            trial_name = (
+                f"{model_name}:{param_name}" if param_name in self._conditional_params else param_name
+            )
             
             try:
                 if param_type == "int":
                     params[param_name] = trial.suggest_int(
-                        param_name, 
+                        trial_name,
                         rules.get("low", 1), 
                         rules.get("high", 100)
                     )
                 elif param_type == "float":
                     params[param_name] = trial.suggest_float(
-                        param_name,
+                        trial_name,
                         rules.get("low", 0.0),
                         rules.get("high", 1.0)
                     )
                 elif param_type == "loguniform":
                     params[param_name] = trial.suggest_float(
-                        param_name,
+                        trial_name,
                         rules.get("low", 0.01),
                         rules.get("high", 1.0),
                         log=True
                     )
                 elif param_type == "categorical":
                     params[param_name] = trial.suggest_categorical(
-                        param_name,
+                        trial_name,
                         rules.get("choices", [])
                     )
             except Exception as e:
                 logger.warning(f"参数 {param_name} 解析失败：{e}")
         
-        # 工厂模式实例化模型
+        # 委托统一模型工厂，确保分类/回归能力校验和默认参数只有一个来源。
         try:
-            if model_name == "lightgbm":
-                return self._build_lightgbm(params)
-            elif model_name == "xgboost":
-                return self._build_xgboost(params)
-            elif model_name == "catboost":
-                return self._build_catboost(params)
-            elif model_name == "random_forest":
-                return self._build_random_forest(params)
-            elif model_name == "logistic_regression":
-                return self._build_logistic_regression(params)
-            else:
-                raise ValueError(f"不支持的模型：{model_name}")
+            from model_code.model_factory import ModelFactory
+
+            safe_params = dict(params)
+            if model_name in {"lightgbm", "xgboost", "random_forest"}:
+                safe_params["n_jobs"] = 1
+            if model_name == "catboost":
+                safe_params.update({"thread_count": 1, "verbose": False})
+            return ModelFactory.build(model_name, task_type=self.task_type, params=safe_params)
         except ImportError as e:
             logger.error(f"模型 {model_name} 依赖缺失：{e}")
             raise
-    
-    def _build_lightgbm(self, params: Dict):
-        """构建 LightGBM 模型"""
-        import lightgbm as lgb
-        
-        # 默认配置
-        default_params = {
-            "objective": "binary" if self.task_type == "binary_classification" else "multiclass",
-            "n_estimators": 200,
-            "verbose": -1,
-            "n_jobs": -1,
-            "random_state": 42
-        }
-        
-        # 多分类任务
-        if self.task_type == "multiclass_classification":
-            # 需要知道类别数
-            default_params["num_classes"] = len(np.unique(self.y))
-        
-        default_params.update(params)
-        return lgb.LGBMClassifier(**default_params)
-    
-    def _build_xgboost(self, params: Dict):
-        """构建 XGBoost 模型"""
-        import xgboost as xgb
-        
-        # 默认配置
-        default_params = {
-            "objective": "binary:logistic" if self.task_type == "binary_classification" else "multi:softprob",
-            "n_estimators": 200,
-            "eval_metric": "auc" if self.task_type == "binary_classification" else "mlogloss",
-            "n_jobs": -1,
-            "random_state": 42,
-            "use_label_encoder": False
-        }
-        
-        # 多分类任务
-        if self.task_type == "multiclass_classification":
-            default_params["num_class"] = len(np.unique(self.y))
-        
-        default_params.update(params)
-        return xgb.XGBClassifier(**default_params)
-    
-    def _build_catboost(self, params: Dict):
-        """构建 CatBoost 模型"""
-        from catboost import CatBoostClassifier
 
-        # 默认配置
-        default_params = {
-            "iterations": 200,
-            "verbose": False,
-            "random_state": 42,
-            "task_type": "CPU"
-        }
+    def _build_estimator(self, trial, model_name: str):
+        model = self._build_model(trial, model_name)
+        if self.feature_transformer is None:
+            return model
+        from sklearn.base import clone
+        from sklearn.pipeline import Pipeline
 
-        # 多分类任务需要设置 num_class
-        if self.task_type == "multiclass_classification":
-            default_params["classes_count"] = len(np.unique(self.y))
+        return Pipeline(
+            [
+                ("features", clone(self.feature_transformer)),
+                ("model", model),
+            ]
+        )
 
-        # 自动类别权重 (处理不平衡)
-        if "auto_class_weights" in params:
-            default_params["auto_class_weights"] = params.pop("auto_class_weights")
-
-        default_params.update(params)
-        return CatBoostClassifier(**default_params)
-    
-    def _build_random_forest(self, params: Dict):
-        """构建随机森林模型"""
-        from sklearn.ensemble import RandomForestClassifier
-        
-        # 默认配置
-        default_params = {
-            "n_estimators": 200,
-            "n_jobs": -1,
-            "random_state": 42,
-            "class_weight": "balanced"  # 自动处理不平衡
-        }
-        
-        default_params.update(params)
-        return RandomForestClassifier(**default_params)
-    
-    def _build_logistic_regression(self, params: Dict):
-        """构建逻辑回归模型"""
-        from sklearn.linear_model import LogisticRegression
-        
-        # 默认配置
-        default_params = {
-            "max_iter": 1000,
-            "n_jobs": -1,
-            "random_state": 42,
-            "class_weight": "balanced"
-        }
-        
-        default_params.update(params)
-        return LogisticRegression(**default_params)
+    def _is_cancelled(self) -> bool:
+        return bool(self.cancel_event is not None and self.cancel_event.is_set())
     
     def objective(self, trial):
         """
@@ -247,9 +204,11 @@ class AutoMLOptimizer:
         Returns:
             float: 交叉验证得分
         """
-        from sklearn.model_selection import StratifiedKFold, cross_val_score
+        from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score
         
         try:
+            if self._is_cancelled():
+                raise OptimizationCancelled("AutoML 优化已取消")
             # 1. 动态选择本次 Trial 要尝试的模型类型
             candidate_models = self.config.get("candidate_models", ["lightgbm"])
             
@@ -260,7 +219,7 @@ class AutoMLOptimizer:
                 model_name = trial.suggest_categorical("model_type", candidate_models)
             
             # 2. 构建该模型及其超参数
-            model = self._build_model(trial, model_name)
+            model = self._build_estimator(trial, model_name)
             
             # 3. 交叉验证 (防止过拟合，保证稳定性)
             if self.task_type in ["binary_classification", "multiclass_classification"]:
@@ -270,7 +229,6 @@ class AutoMLOptimizer:
                     random_state=42
                 )
             else:
-                from sklearn.model_selection import KFold
                 cv = KFold(
                     n_splits=self.cv_splits,
                     shuffle=True,
@@ -287,17 +245,30 @@ class AutoMLOptimizer:
                 self.y,
                 cv=cv,
                 scoring=scoring,
-                n_jobs=self.n_jobs
+                n_jobs=self.n_jobs,
+                error_score="raise",
             )
+
+            if self._is_cancelled():
+                raise OptimizationCancelled("AutoML 优化已取消")
+
+            mean_score = float(np.mean(scores))
+            return -mean_score if self.metric in {"rmse", "mae"} else mean_score
             
-            return np.mean(scores)
-            
+        except OptimizationCancelled:
+            raise
         except Exception as e:
             logger.warning(f"Trial 失败：{e}")
-            return 0.0  # 返回最低分
+            trial.set_user_attr("failure", str(e))
+            import optuna
+            raise optuna.TrialPruned(str(e)) from e
     
     def _get_scoring_metric(self) -> str:
-        """获取 sklearn 评分指标名称"""
+        """获取 sklearn 评分指标名称（多分类 roc_auc 自动切换为 OVR 加权）"""
+        if self.metric == "roc_auc" and self.task_type == "multiclass_classification":
+            return "roc_auc_ovr_weighted"
+        if self.task_type == "multiclass_classification" and self.metric in {"f1", "precision", "recall"}:
+            return f"{self.metric}_weighted"
         metric_mapping = {
             "roc_auc": "roc_auc",
             "accuracy": "accuracy",
@@ -313,27 +284,29 @@ class AutoMLOptimizer:
     
     def optimize(self, n_trials: Optional[int] = None,
                  timeout: Optional[int] = None,
-                 show_progress: bool = True) -> Tuple:
+                 show_progress: bool = True,
+                 callbacks: Optional[List] = None) -> Tuple:
         """
         启动贝叶斯搜索
-        
+
         Args:
             n_trials: Trial 次数 (默认使用配置中的值)
             timeout: 超时时间 (秒)
             show_progress: 是否显示进度条
-            
+            callbacks: 额外的 Optuna 回调（如 SSE 实时进度推送），逐个 Trial 触发
+
         Returns:
-            Tuple: (study, best_model)
+            Tuple: (study, best_model)。Optuna study 用模型前缀区分冲突参数，
+            self.best_params 保留模型参数的原始名称。
         """
         import optuna
-        
+
         # 设置 Trial 次数
         if n_trials is None:
             n_trials = self.config.get("n_trials", 30)
         
-        # 确定优化方向
-        direction = "maximize" if self.metric in ["roc_auc", "accuracy", "f1", 
-                                                   "precision", "recall", "r2"] else "minimize"
+        # 使用可读分数：误差为正数并最小化，收益指标最大化。
+        direction = METRIC_DIRECTION[self.metric]
         
         # 创建 Study
         self.best_study = optuna.create_study(
@@ -357,30 +330,45 @@ class AutoMLOptimizer:
             callback = TQDMProgressCallback(n_trials)
         else:
             callback = None
-        
+
+        # 合并进度条回调与调用方回调（如 SSE 实时推送）
+        def stop_on_cancel(study, trial):
+            if self._is_cancelled():
+                study.stop()
+
+        optuna_callbacks = ([callback] if callback else []) + [stop_on_cancel] + list(callbacks or [])
+
         # 启动寻优
         logger.info(f"开始贝叶斯优化，{n_trials} 次 Trial...")
-        
-        try:
-            self.best_study.optimize(
-                self.objective,
-                n_trials=n_trials,
-                timeout=timeout,
-                callbacks=[callback] if callback else [],
-                show_progress_bar=show_progress
-            )
-        except Exception as e:
-            logger.error(f"优化过程中断：{e}")
+
+        self.best_study.optimize(
+            self.objective,
+            n_trials=n_trials,
+            timeout=timeout,
+            callbacks=optuna_callbacks,
+            show_progress_bar=False
+        )
+
+        if self._is_cancelled():
+            raise OptimizationCancelled("AutoML 优化已取消")
+
+        successful_trials = [
+            trial for trial in self.best_study.trials
+            if trial.value is not None and not trial.user_attrs.get("failure")
+        ]
+        if not successful_trials:
+            failures = [trial.user_attrs.get("failure") for trial in self.best_study.trials if trial.user_attrs.get("failure")]
+            detail = failures[0] if failures else "没有完成的 Trial"
+            raise RuntimeError(f"所有 AutoML Trial 均失败：{detail}")
         
         # 输出最佳结果
         logger.info(f"最佳 Trial 分数：{self.best_study.best_value:.4f}")
-        logger.info(f"最佳模型与参数：{self.best_study.best_params}")
         
         # 保存最佳参数
-        self.best_params = self.best_study.best_params
+        self.best_params = dict(self.best_study.best_params)
 
         # 用全量训练集重新训练最佳模型
-        best_model_name = self.best_params.pop("model_type", None)
+        best_model_name = self.best_params.get("model_type")
 
         # 如果没有 model_type，尝试从候选模型中获取
         if best_model_name is None:
@@ -396,20 +384,23 @@ class AutoMLOptimizer:
                     best_model_name = candidate_models[0]
 
         if best_model_name:
+            # Study params keep their Optuna keys. The optimizer exposes estimator parameter names.
+            prefix = f"{best_model_name}:"
+            self.best_params = {
+                name.removeprefix(prefix): value
+                for name, value in self.best_params.items()
+            }
+            logger.info(f"最佳模型与参数：{self.best_params}")
             logger.info(f"使用最佳参数重新训练 {best_model_name}...")
             try:
-                self.best_model = self._build_model(self.best_study.best_trial, best_model_name)
+                self.best_model = self._build_estimator(self.best_study.best_trial, best_model_name)
                 self.best_model.fit(self.X, self.y)
                 self.best_score = self.best_study.best_value
                 logger.info(f"模型训练完成，最佳得分：{self.best_score:.4f}")
             except Exception as e:
                 logger.error(f"模型训练失败：{e}")
-                # 尝试使用默认参数创建模型
-                try:
-                    self.best_model = self._build_model(self.best_study.best_trial, best_model_name)
-                    # 不使用 fit，直接返回
-                except:
-                    self.best_model = None
+                self.best_model = None
+                raise RuntimeError(f"最佳模型全量训练失败：{e}") from e
         else:
             logger.warning("无法确定最佳模型类型")
 

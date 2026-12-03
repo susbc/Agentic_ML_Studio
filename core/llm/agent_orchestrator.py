@@ -40,7 +40,8 @@ class AgentOrchestrator:
         base_url: Optional[str] = None,
         model_name: str = "qwen-plus",
         temperature: float = 0.0,
-        max_retries: int = 3
+        max_retries: int = 3,
+        request_timeout: Optional[float] = None,
     ):
         """
         初始化编排器
@@ -51,6 +52,7 @@ class AgentOrchestrator:
             model_name: 模型名称
             temperature: 温度 (0.0 保证工程输出确定性)
             max_retries: 最大重试次数
+            request_timeout: 单次模型请求的超时秒数
         """
         self.api_key = api_key
         self.base_url = base_url
@@ -59,11 +61,21 @@ class AgentOrchestrator:
         self.max_retries = max_retries
         
         # 初始化 LLM
+        request_options = {}
+        if request_timeout is not None:
+            import httpx
+
+            request_options = {
+                "timeout": request_timeout,
+                "max_retries": 0,
+                "http_client": httpx.Client(follow_redirects=False),
+            }
         self.llm = ChatOpenAI(
             temperature=temperature,
             model=model_name,
             api_key=api_key,
-            base_url=base_url or "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            base_url=base_url or "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            **request_options,
         )
         
         logger.info(f"AgentOrchestrator 初始化完成：{model_name} (temperature={temperature})")
