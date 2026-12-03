@@ -152,6 +152,7 @@ def run(executable):
         data_dir = temp_dir / APP_NAME
         if sys.platform == "darwin":
             data_dir = temp_dir / "Library" / "Application Support" / APP_NAME
+        env["ML_RUNTIME_STATE_DIR"] = str(data_dir / "saved" / "runtime_state")
         log_path = temp_dir / "console.log"
         with log_path.open("wb") as log:
             app = subprocess.Popen(

@@ -14,7 +14,7 @@ $Setup = Join-Path (Resolve-Path $Output).Path "agentic-ml-studio-$Version-windo
 $Compiler = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
 if (-not $Compiler) { $Compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe' }
 if (-not (Test-Path $Compiler)) { throw 'NSIS compiler was not found' }
-& $Compiler "/DAPP_VERSION=$Version" "/DOUTPUT_FILE=$Setup" "/DLICENSE_FILE=$Root\LICENSE" `
+& $Compiler '/WX' "/DAPP_VERSION=$Version" "/DOUTPUT_FILE=$Setup" "/DLICENSE_FILE=$Root\LICENSE" `
     "/DBUNDLE_DIR=$Bundle" (Join-Path $PSScriptRoot 'setup.nsi')
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $Setup)) { throw 'Installer creation failed' }
 

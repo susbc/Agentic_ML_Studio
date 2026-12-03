@@ -92,6 +92,10 @@ jobs:
         run: brew list libomp >/dev/null 2>&1 || brew install libomp
       - name: Freeze Windows or macOS app
         if: matrix.platform != 'linux'
+        env:
+          ML_ARTIFACT_ROOT: ${{ runner.temp }}/desktop-build-state
+          ML_RUNTIME_STATE_DIR: ${{ runner.temp }}/desktop-build-state/runtime-state
+          UPDATE_CHECK_ENABLED: 'false'
         run: |
           python packaging/install_desktop_dependencies.py
           python -m PyInstaller agentic_ml_studio.spec --noconfirm
@@ -113,6 +117,7 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           bash packaging/linux/build_deb.sh "$RUNNER_TEMP/frozen/agentic-ml-studio" "$PACKAGE_ARCH" release-assets
+          sudo apt-get update -q
           sudo apt-get install --no-install-recommends -y "$PWD"/release-assets/*.deb
           test -f /usr/share/applications/agentic-ml-studio.desktop
           python3 packaging/smoke.py /usr/bin/agentic-ml-studio
