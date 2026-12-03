@@ -39,6 +39,7 @@
 helper 与启动分离：单测只调 helper（tests/test_launcher.py），不拉起服务。
 开发态可直接 `python launcher.py`（等价于在项目根起 uvicorn + 开浏览器）。
 """
+import io
 import logging
 import multiprocessing
 import os
@@ -520,6 +521,12 @@ def _open_browser(url: str) -> None:
 
 def main() -> None:
     """打包入口：spawn 拦截 → env 重定向 → 单实例锁 → 起服务 → 开浏览器。"""
+    if is_frozen() and os.name == "nt":
+        # A redirected Windows console can use a code page that lacks Chinese or emoji.
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, io.TextIOWrapper):
+                stream.reconfigure(errors="backslashreplace")
+
     if intercept_frozen_spawn():
         # 子进程 spawn（-c / loky -m / loky Windows 裸句柄）：引导载荷已按
         # 原生语义执行完毕（正常在其内部 sys.exit），直接返回

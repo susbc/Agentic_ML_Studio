@@ -89,7 +89,13 @@ jobs:
         if: matrix.platform == 'macos'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
-        run: brew list libomp >/dev/null 2>&1 || brew install libomp
+        run: |
+          if brew list libomp >/dev/null 2>&1; then
+            brew upgrade libomp
+          else
+            brew install libomp
+          fi
+          printf 'AGENTIC_DESKTOP_LIBOMP_PATH=%s\n' "$(brew --prefix libomp)/lib/libomp.dylib" >> "$GITHUB_ENV"
       - name: Freeze Windows or macOS app
         if: matrix.platform != 'linux'
         env:

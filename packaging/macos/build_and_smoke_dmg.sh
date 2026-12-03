@@ -25,7 +25,35 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$stage/image" "$stage/installed" "$mount" "$output"
-ditto "$bundle" "$stage/image/$app_name"
+staged_app="$stage/image/$app_name"
+ditto "$bundle" "$staged_app"
+
+# PyInstaller can select sklearn's older copy as the shared OpenMP runtime.
+# Replace the resolved file after assembly so the bundle's existing aliases stay intact.
+openmp="${AGENTIC_DESKTOP_LIBOMP_PATH:-$(brew --prefix libomp)/lib/libomp.dylib}"
+lipo "$openmp" -verify_arch "$machine"
+"$python_exec" - "$staged_app" "$openmp" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+
+app = Path(sys.argv[1]).resolve(strict=True)
+source = Path(sys.argv[2]).resolve(strict=True)
+destination = (app / "Contents" / "Frameworks" / "libomp.dylib").resolve(strict=True)
+if not destination.is_relative_to(app) or not destination.is_file():
+    raise SystemExit("The packaged OpenMP runtime must resolve to a file inside the app bundle.")
+shutil.copy2(source, destination)
+
+license_file = source.parent.parent / "LICENSE.TXT"
+if license_file.is_file():
+    license_dest = (app / "Contents" / "Resources" / "third_party_licenses" / "libomp" / "LICENSE.TXT").resolve()
+    if not license_dest.is_relative_to(app):
+        raise SystemExit("The OpenMP license path must stay inside the app bundle.")
+    license_dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(license_file, license_dest)
+PY
+codesign --force --deep --sign - --all-architectures --timestamp=none "$staged_app"
+
 ln -s /Applications "$stage/image/Applications"
 cp "$root/LICENSE" "$root/NOTICE" "$stage/image/"
 dmg="$output/agentic-ml-studio-$version-macos-$arch.dmg"
@@ -36,5 +64,5 @@ mounted=true
 test "$(readlink "$mount/Applications")" = /Applications
 ditto "$mount/$app_name" "$stage/installed/$app_name"
 executable="$stage/installed/$app_name/Contents/MacOS/agentic-ml-studio"
-lipo -verify_arch "$machine" "$executable"
+lipo "$executable" -verify_arch "$machine"
 "$python_exec" "$root/packaging/smoke.py" "$executable"

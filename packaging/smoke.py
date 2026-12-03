@@ -162,6 +162,14 @@ def run(executable):
                 origin = start_url(app, data_dir / "launcher.port")
                 check_vue_and_mcp(origin)
                 train_synthetic_model(origin)
+                subprocess.run(
+                    [str(executable), "-c", "import lightgbm, xgboost, catboost"],
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    timeout=45,
+                    check=True,
+                )
             except BaseException:
                 for failure_log in (log_path, data_dir / "logs" / "launcher.log"):
                     if failure_log.exists():
