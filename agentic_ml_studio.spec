@@ -55,6 +55,8 @@ hiddenimports = []
 # 必须用 filter 在入队前排除——过滤发生在 import 之前，安全。
 _SUBMODULE_FILTERS = {
     "xgboost": lambda name: not name.startswith("xgboost.testing"),
+    # The embedded MCP server uses no CLI. Importing mcp.cli exits without the CLI extra.
+    "mcp": lambda name: name != "mcp.cli" and not name.startswith("mcp.cli."),
 }
 
 
