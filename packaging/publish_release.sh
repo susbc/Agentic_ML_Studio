@@ -30,4 +30,9 @@ if [[ -z "$release_state" ]]; then
     gh release create "$tag" --verify-tag --draft --title "Agentic ML Studio $tag" --generate-notes
 fi
 gh release upload "$tag" "$assets"/* --clobber
+release_id="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+    --jq ".[] | select(.tag_name == \"$tag\") | .id")"
+[[ "$release_id" =~ ^[0-9]+$ ]]
+gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" |
+    python3 packaging/release_checksums.py "$assets" --verify-draft
 gh release edit "$tag" --draft=false

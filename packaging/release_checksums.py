@@ -1,6 +1,8 @@
-"""Verify all expected native packages and generate SHA256SUMS.txt."""
+"""Generate release checksums and verify the uploaded draft against them."""
 
+import argparse
 from hashlib import file_digest
+import json
 from pathlib import Path
 import sys
 
@@ -33,5 +35,35 @@ def main(directory: Path) -> None:
     (directory / "SHA256SUMS.txt").write_text("".join(checksum_rows), encoding="utf-8")
 
 
+def verify_draft(directory: Path) -> None:
+    draft = json.load(sys.stdin)
+    if draft["draft"] is not True:
+        raise SystemExit("Release asset verification requires a draft.")
+
+    manifest = directory / "SHA256SUMS.txt"
+    expected = {}
+    for row in manifest.read_text(encoding="utf-8").splitlines():
+        digest, name = row.split("  ", maxsplit=1)
+        expected[name] = f"sha256:{digest}"
+    with manifest.open("rb") as file:
+        expected[manifest.name] = f"sha256:{file_digest(file, 'sha256').hexdigest()}"
+
+    assets = draft["assets"]
+    actual = {
+        asset["name"]: asset.get("digest")
+        for asset in assets
+        if asset["state"] == "uploaded"
+    }
+    if len(actual) != len(assets) or actual != expected:
+        raise SystemExit("Draft assets do not match the verified release checksums.")
+
+
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--verify-draft", action="store_true")
+    args = parser.parse_args()
+    if args.verify_draft:
+        verify_draft(args.directory)
+    else:
+        main(args.directory)

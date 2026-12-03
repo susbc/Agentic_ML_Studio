@@ -1,12 +1,10 @@
 name: Desktop installers
 
 on:
-  push:
-    tags: ['v[0-9]*.[0-9]*.[0-9]*']
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish after all native installers pass (release branch or matching version tag)
+        description: Sign and publish the installers from the release branch
         type: boolean
         default: false
 
@@ -17,12 +15,16 @@ jobs:
   frontend:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    environment: ${{ inputs.publish && github.ref == 'refs/heads/release' && 'desktop-signing' || 'desktop-validation' }}
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       publish: ${{ steps.version.outputs.publish }}
+      windows_signing_provider: ${{ steps.signing.outputs.windows_provider }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - id: version
         name: Verify release version and ref
         shell: bash
@@ -33,17 +35,50 @@ jobs:
           [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           tag="v$version"
           publish=false
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            [[ "$GITHUB_REF_NAME" == "$tag" ]]
-          fi
-          if [[ "$GITHUB_EVENT_NAME" == push || "$PUBLISH_REQUESTED" == true ]]; then
-            if [[ "$GITHUB_REF" != "refs/tags/$tag" && "$GITHUB_REF" != refs/heads/release ]]; then
-              echo 'Publishing requires the release branch or matching VERSION tag.' >&2
+          if [[ "$PUBLISH_REQUESTED" == true ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/release ]]; then
+              echo 'Publishing requires the release branch.' >&2
               exit 1
             fi
             publish=true
           fi
           printf 'version=%s\ntag=%s\npublish=%s\n' "$version" "$tag" "$publish" >> "$GITHUB_OUTPUT"
+      - name: Check the required release signing configuration
+        id: signing
+        if: steps.version.outputs.publish == 'true'
+        shell: bash
+        env:
+          WINDOWS_SIGNING_PROVIDER: ${{ vars.WINDOWS_SIGNING_PROVIDER || 'azure' }}
+          WINDOWS_SIGNER_THUMBPRINT: ${{ vars.WINDOWS_SIGNER_THUMBPRINT }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          required=(
+            APPLE_DEVELOPER_ID_P12_BASE64 APPLE_DEVELOPER_ID_P12_PASSWORD
+            APPLE_NOTARY_KEY_BASE64 APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID
+          )
+          case "$WINDOWS_SIGNING_PROVIDER" in
+            azure) required+=(AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE) ;;
+            store) required+=(WINDOWS_SIGNER_THUMBPRINT) ;;
+            *) echo '::error::WINDOWS_SIGNING_PROVIDER must be azure or store.'; exit 1 ;;
+          esac
+          missing=()
+          for name in "${required[@]}"; do
+            if [[ -z "${!name}" ]]; then missing+=("$name"); fi
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::Set the missing signing settings for desktop-signing: ${missing[*]}"
+            exit 1
+          fi
+          printf 'windows_provider=%s\n' "$WINDOWS_SIGNING_PROVIDER" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -61,12 +96,12 @@ jobs:
     needs: frontend
     name: Package ${{ matrix.platform }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: ${{ matrix.platform == 'macos' && 60 || 35 }}
+    environment: ${{ matrix.platform == 'macos' && needs.frontend.outputs.publish == 'true' && 'desktop-signing' || 'desktop-validation' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: windows, arch: x64, runner: windows-2022, extension: exe }
           - { platform: linux, arch: x64, runner: ubuntu-24.04, extension: deb, manylinux_arch: x86_64 }
           - { platform: linux, arch: arm64, runner: ubuntu-24.04-arm, extension: deb, manylinux_arch: aarch64 }
           - { platform: macos, arch: x64, runner: macos-15-intel, extension: dmg }
@@ -76,6 +111,8 @@ jobs:
       MANYLINUX_ARCH: ${{ matrix.manylinux_arch }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: desktop-vue-dist
@@ -96,7 +133,7 @@ jobs:
             brew install libomp
           fi
           printf 'AGENTIC_DESKTOP_LIBOMP_PATH=%s\n' "$(brew --prefix libomp)/lib/libomp.dylib" >> "$GITHUB_ENV"
-      - name: Freeze Windows or macOS app
+      - name: Freeze macOS app
         if: matrix.platform != 'linux'
         env:
           ML_ARTIFACT_ROOT: ${{ runner.temp }}/desktop-build-state
@@ -105,12 +142,15 @@ jobs:
         run: |
           python packaging/install_desktop_dependencies.py
           python -m PyInstaller agentic_ml_studio.spec --noconfirm
-      - name: Install, smoke-test and uninstall the Windows installer
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: ./packaging/windows/build_and_smoke.ps1 -Bundle dist/agentic-ml-studio -Output release-assets
       - name: Build and launch the mounted macOS disk image
         if: matrix.platform == 'macos'
+        env:
+          DESKTOP_SIGNING_REQUIRED: ${{ needs.frontend.outputs.publish }}
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
         run: bash packaging/macos/build_and_smoke_dmg.sh 'dist/Agentic ML Studio.app' "$PACKAGE_ARCH" release-assets
       - name: Freeze and smoke-test at the Linux glibc baseline
         if: matrix.platform == 'linux'
@@ -134,20 +174,102 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  release-assets:
-    needs: [frontend, package]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+  windows:
+    needs: frontend
+    name: Package windows x64
+    runs-on: ${{ needs.frontend.outputs.windows_signing_provider == 'store' && fromJSON('["self-hosted","Windows","X64","desktop-signing"]') || 'windows-2022' }}
+    environment: ${{ needs.frontend.outputs.publish == 'true' && 'desktop-signing' || 'desktop-validation' }}
+    timeout-minutes: 40
     permissions:
-      contents: write
-    outputs:
-      tag: ${{ needs.frontend.outputs.tag }}
-      publish: ${{ needs.frontend.outputs.publish }}
-    concurrency:
-      group: desktop-release-${{ needs.frontend.outputs.tag }}
-      cancel-in-progress: false
+      contents: read
+      id-token: write
+    env:
+      WINDOWS_SIGNING_PROVIDER: ${{ needs.frontend.outputs.windows_signing_provider }}
+      WINDOWS_SIGNER_THUMBPRINT: ${{ needs.frontend.outputs.windows_signing_provider == 'store' && vars.WINDOWS_SIGNER_THUMBPRINT || '' }}
+      WINDOWS_SIGNING_TIMESTAMP_URL: ${{ needs.frontend.outputs.windows_signing_provider == 'store' && vars.WINDOWS_SIGNING_TIMESTAMP_URL || '' }}
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-vue-dist
+          path: frontend/dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Freeze Windows app
+        env:
+          ML_ARTIFACT_ROOT: ${{ runner.temp }}/desktop-build-state
+          ML_RUNTIME_STATE_DIR: ${{ runner.temp }}/desktop-build-state/runtime-state
+          UPDATE_CHECK_ENABLED: 'false'
+        run: |
+          python packaging/install_desktop_dependencies.py
+          python -m PyInstaller agentic_ml_studio.spec --noconfirm
+      - name: Build and test the unsigned validation installer
+        if: needs.frontend.outputs.publish != 'true'
+        run: ./packaging/windows/build_and_smoke.ps1 -Bundle dist/agentic-ml-studio -Output release-assets
+      - name: Prepare the launcher and uninstaller for signing
+        if: needs.frontend.outputs.publish == 'true'
+        run: ./packaging/windows/build_and_smoke.ps1 -Bundle dist/agentic-ml-studio -Output release-assets -Stage ExportUninstaller -SigningDirectory "${{ runner.temp }}/desktop-windows-signing"
+      - name: Sign in to Azure using GitHub OIDC
+        if: needs.frontend.outputs.publish == 'true' && env.WINDOWS_SIGNING_PROVIDER == 'azure'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Sign the Windows launcher and uninstaller with Azure
+        if: needs.frontend.outputs.publish == 'true' && env.WINDOWS_SIGNING_PROVIDER == 'azure'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\dist\agentic-ml-studio\agentic-ml-studio.exe
+            ${{ runner.temp }}\desktop-windows-signing\Uninstall.exe
+          exclude-environment-credential: true
+      - name: Sign the Windows launcher and uninstaller with the certificate store
+        if: needs.frontend.outputs.publish == 'true' && env.WINDOWS_SIGNING_PROVIDER == 'store'
+        run: ./packaging/windows/build_and_smoke.ps1 -Bundle dist/agentic-ml-studio -Output release-assets -Stage Sign -SigningPhase Bundle -SigningDirectory "${{ runner.temp }}/desktop-windows-signing"
+      - name: Build the installer with signed components
+        if: needs.frontend.outputs.publish == 'true'
+        run: ./packaging/windows/build_and_smoke.ps1 -Bundle dist/agentic-ml-studio -Output release-assets -Stage Build -RequireSignature -SigningDirectory "${{ runner.temp }}/desktop-windows-signing"
+      - name: Sign the Windows installer with Azure
+        if: needs.frontend.outputs.publish == 'true' && env.WINDOWS_SIGNING_PROVIDER == 'azure'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\release-assets\agentic-ml-studio-${{ needs.frontend.outputs.version }}-windows-x64.exe
+          exclude-environment-credential: true
+      - name: Sign the Windows installer with the certificate store
+        if: needs.frontend.outputs.publish == 'true' && env.WINDOWS_SIGNING_PROVIDER == 'store'
+        run: ./packaging/windows/build_and_smoke.ps1 -Bundle dist/agentic-ml-studio -Output release-assets -Stage Sign -SigningPhase Installer
+      - name: Verify signatures and test the signed installer
+        if: needs.frontend.outputs.publish == 'true'
+        run: ./packaging/windows/build_and_smoke.ps1 -Bundle dist/agentic-ml-studio -Output release-assets -Stage Smoke -RequireSignature
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-package-windows-x64
+          path: release-assets/agentic-ml-studio-${{ needs.frontend.outputs.version }}-windows-x64.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  release-assets:
+    needs: [frontend, package, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: desktop-package-*
@@ -161,16 +283,32 @@ jobs:
           path: release-assets/
           if-no-files-found: error
           compression-level: 0
+
+  publish:
+    needs: [frontend, release-assets]
+    if: needs.frontend.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    environment: desktop-signing
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: desktop-release-${{ needs.frontend.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-release-assets
+          path: release-assets
       - name: Publish the tested desktop release
-        if: needs.frontend.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.frontend.outputs.tag }}
         run: bash packaging/publish_release.sh "$RELEASE_TAG" "$GITHUB_SHA" release-assets
 
   github-packages:
-    needs: release-assets
-    if: needs.release-assets.outputs.publish == 'true'
+    needs: [frontend, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -184,7 +322,7 @@ jobs:
       - name: Mirror the published installers to GitHub Packages
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.release-assets.outputs.tag }}
+          RELEASE_TAG: ${{ needs.frontend.outputs.tag }}
         run: |
           gh release download "$RELEASE_TAG" --dir release-assets \
             --pattern 'agentic-ml-studio-*' --pattern SHA256SUMS.txt

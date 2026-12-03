@@ -52,17 +52,24 @@ if license_file.is_file():
     license_dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(license_file, license_dest)
 PY
-codesign --force --deep --sign - --all-architectures --timestamp=none "$staged_app"
-
 ln -s /Applications "$stage/image/Applications"
 cp "$root/LICENSE" "$root/NOTICE" "$stage/image/"
-dmg="$output/agentic-ml-studio-$version-macos-$arch.dmg"
-hdiutil create -quiet -ov -format UDZO -fs HFS+ -volname 'Agentic ML Studio' -srcfolder "$stage/image" "$dmg"
+name="agentic-ml-studio-$version-macos-$arch.dmg"
+dmg="$stage/$name"
+"$python_exec" "$root/packaging/macos/create_disk_image.py" "$staged_app" "$dmg"
+unset APPLE_DEVELOPER_ID_P12_BASE64 APPLE_DEVELOPER_ID_P12_PASSWORD
+unset APPLE_NOTARY_KEY_BASE64 APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID
 hdiutil verify -quiet "$dmg"
 hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mount" "$dmg"
 mounted=true
 test "$(readlink "$mount/Applications")" = /Applications
 ditto "$mount/$app_name" "$stage/installed/$app_name"
+if [[ "${DESKTOP_SIGNING_REQUIRED:-false}" == true ]]; then
+    codesign --verify --deep --strict "$stage/installed/$app_name"
+fi
 executable="$stage/installed/$app_name/Contents/MacOS/agentic-ml-studio"
 lipo "$executable" -verify_arch "$machine"
 "$python_exec" "$root/packaging/smoke.py" "$executable"
+hdiutil detach "$mount" -quiet
+mounted=false
+mv -f -- "$dmg" "$output/$name"
