@@ -14,6 +14,7 @@ import os
 import shutil
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
@@ -311,6 +312,31 @@ def cleanup_artifact_transaction(paths: WorkflowArtifactPaths) -> None:
             return
     paths.journal.unlink(missing_ok=True)
     _fsync_directory(paths.artifact.parent)
+
+
+def commit_staged_workflow_artifact(
+    paths: WorkflowArtifactPaths,
+    run_id: str,
+    previous_completed_state: Optional[Dict[str, Any]],
+    check_current: Callable[[], None],
+    commit_state: Callable[[], None],
+) -> None:
+    """Publish a staged model and commit its state while holding the artifact lock."""
+    journal = begin_artifact_transaction(paths, run_id, previous_completed_state)
+    check_current()
+    journal = publish_staged_artifact(paths, journal)
+    check_current()
+    commit_state()
+    try:
+        update_transaction_stage(paths, journal, "state_committed")
+        cleanup_artifact_transaction(paths)
+    except Exception:
+        logger.warning(
+            "延迟清理工作流 artifact 事务 task_id=%s run_id=%s",
+            paths.task_id,
+            run_id,
+            exc_info=True,
+        )
 
 
 def _paths_from_journal(

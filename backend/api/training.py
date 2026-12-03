@@ -23,6 +23,11 @@ from pydantic import BaseModel, Field
 
 from ._common import validate_entity_id
 from backend.runtime_state import TaskQueueFullError, background_tasks, runtime_state
+from backend.storage.training_datasets import (
+    DATASET_BLOB_NAMESPACE,
+    DATASET_NAMESPACE,
+    load_training_dataset,
+)
 from backend.services.mlops_monitoring import write_baseline_for_saved_model
 from backend.services.datasets import (
     calibrate_binary_threshold,
@@ -91,8 +96,6 @@ class TrainingJob:
 training_datasets: Dict[str, TrainingDataset] = {}
 training_jobs: Dict[str, TrainingJob] = {}
 training_lock = threading.RLock()
-DATASET_NAMESPACE = "training_datasets"
-DATASET_BLOB_NAMESPACE = "training_dataset_frames"
 JOB_NAMESPACE = "training_jobs"
 RESULT_BLOB_NAMESPACE = "training_job_results"
 
@@ -131,14 +134,14 @@ def _persist_dataset(dataset: TrainingDataset) -> None:
 
 
 def _restore_dataset(dataset_id: str) -> Optional[TrainingDataset]:
-    payload = runtime_state.get(DATASET_NAMESPACE, dataset_id)
-    if payload is None:
-        return None
     try:
-        frame = runtime_state.load_blob(DATASET_BLOB_NAMESPACE, dataset_id)
+        stored = load_training_dataset(runtime_state, dataset_id)
     except FileNotFoundError:
         logger.error("Persisted training dataset is incomplete: %s", dataset_id)
         return None
+    if stored is None:
+        return None
+    payload, frame = stored
     restored_payload = dict(payload)
     if "problem_spec" not in restored_payload:
         try:

@@ -3,6 +3,7 @@ import json
 from fastapi.testclient import TestClient
 
 from backend.main import app
+from backend.services import agent_pipeline
 
 
 def test_llm_provider_lifecycle_never_returns_plain_api_key(monkeypatch, tmp_path):
@@ -206,3 +207,43 @@ def test_llm_provider_base_url_rejects_metadata_and_link_local(monkeypatch, tmp_
     # 回环（本地 Ollama）与内网（私有化 LLM 网关）是合法用途，必须保持可用
     assert create("local-ollama", "http://127.0.0.1:11434/v1").status_code == 201
     assert create("private-gateway", "http://10.0.0.5:8000/v1").status_code == 201
+
+
+def test_provider_timeout_is_validated_and_controls_agent_requests(monkeypatch, tmp_path):
+    monkeypatch.setenv("LLM_CONFIG_PATH", str(tmp_path / "llm_providers.json"))
+    client = TestClient(app)
+    payload = {
+        "name": "local-agent",
+        "type": "openai",
+        "config": {"api_key": "sk-local-fake", "base_url": "http://127.0.0.1:11434/v1"},
+    }
+    for invalid in (0, 601, 30.5, True, "120"):
+        invalid_payload = {**payload, "config": {**payload["config"], "request_timeout": invalid}}
+        assert client.post("/api/llm/providers", json=invalid_payload).status_code == 422
+
+    created = client.post("/api/llm/providers", json=payload)
+    assert created.status_code == 201
+    provider_path = f"/api/llm/providers/{created.json()['id']}"
+    assert client.post(f"{provider_path}/activate").status_code == 200
+
+    def capture_timeout(*, request_timeout, **kwargs):
+        return request_timeout
+
+    monkeypatch.setattr(agent_pipeline, "create_orchestrator", capture_timeout)
+    assert agent_pipeline._configured_agents() == 20
+
+    patched = client.patch(provider_path, json={"config": {"request_timeout": 600}})
+    assert patched.status_code == 200
+    assert patched.json()["config"]["request_timeout"] == 600
+    assert agent_pipeline._configured_agents() == 600
+
+    preserved = client.patch(provider_path, json={"config": {"model": "updated-model"}})
+    assert preserved.json()["config"]["request_timeout"] == 600
+    assert client.patch(provider_path, json={"config": {"request_timeout": 601}}).status_code == 422
+    assert agent_pipeline._configured_agents() == 600
+
+    cleared = client.patch(provider_path, json={"config": {"request_timeout": None}})
+    assert cleared.status_code == 200
+    assert "request_timeout" not in cleared.json()["config"]
+    assert cleared.json()["config"]["has_api_key"]
+    assert agent_pipeline._configured_agents() == 20

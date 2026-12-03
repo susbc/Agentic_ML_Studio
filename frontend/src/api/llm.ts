@@ -8,6 +8,7 @@ export interface LlmProviderConfig {
   has_api_key?: boolean
   base_url?: string
   model?: string
+  request_timeout?: number | null
   secret_key?: string
   secret_key_masked?: string
   has_secret_key?: boolean

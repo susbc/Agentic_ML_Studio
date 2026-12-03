@@ -53,6 +53,62 @@ def test_optimizer_reports_task_incompatible_model_build_failure():
         optimizer.optimize(n_trials=1, show_progress=False)
 
 
+@pytest.mark.parametrize(
+    "other_depth",
+    [
+        {"type": "categorical", "choices": [6, 8]},
+        {"type": "int", "low": 6, "high": 8},
+    ],
+)
+def test_optimizer_keeps_conflicting_model_parameters_through_refit(monkeypatch, other_depth):
+    from optuna.trial import TrialState
+    from sklearn.tree import DecisionTreeClassifier
+
+    from model_code.model_factory import ModelFactory
+
+    def build(algorithm, *, task_type, params):
+        assert params["n_estimators"] in (100, 200)
+        assert not any(":" in name for name in params)
+        return DecisionTreeClassifier(max_depth=params["max_depth"], random_state=42)
+
+    monkeypatch.setattr(ModelFactory, "build", staticmethod(build))
+    frame = pd.DataFrame({"x": np.arange(40)})
+    target = frame["x"].ge(20).astype(int)
+    tree_count = {"type": "categorical", "choices": [100, 200]}
+    config = {
+        "task_type": "binary_classification",
+        "optimization_metric": "roc_auc",
+        "candidate_models": ["lightgbm", "random_forest"],
+        "search_spaces": {
+            "lightgbm": {
+                "max_depth": {"type": "categorical", "choices": [3, 5]},
+                "n_estimators": tree_count,
+            },
+            "random_forest": {"max_depth": other_depth, "n_estimators": tree_count},
+        },
+    }
+
+    optimizer = AutoMLOptimizer(frame, target, config, cv_splits=2, n_jobs=1)
+    study, model = optimizer.optimize(n_trials=8, show_progress=False)
+
+    assert {trial.params["model_type"] for trial in study.trials} == set(config["candidate_models"])
+    for trial in study.trials:
+        assert trial.state == TrialState.COMPLETE
+        name = trial.params["model_type"]
+        assert set(trial.params) == {"model_type", f"{name}:max_depth", "n_estimators"}
+        depths = (3, 5) if name == "lightgbm" else other_depth.get("choices", (6, 7, 8))
+        assert trial.params[f"{name}:max_depth"] in depths
+
+    best = study.best_params
+    name = best["model_type"]
+    assert optimizer.best_params == {
+        "model_type": name,
+        "max_depth": best[f"{name}:max_depth"],
+        "n_estimators": best["n_estimators"],
+    }
+    assert model.max_depth == optimizer.best_params["max_depth"]
+
+
 def test_optimizer_fits_stateful_feature_executor_inside_each_cv_fold(monkeypatch):
     """A validation-only statistic/category must not enter that fold's executor state."""
     fit_records: list[dict] = []

@@ -114,6 +114,19 @@
             <el-input data-testid="llm-provider-base-url-input" v-model="form.baseUrl" placeholder="兼容 OpenAI 的服务地址，可留空" />
           </label>
 
+          <label v-if="supportsAgentTimeout" class="field-row">
+            <span>Agent 请求超时（秒）</span>
+            <el-input
+              data-testid="llm-provider-request-timeout-input"
+              v-model="form.requestTimeout"
+              inputmode="numeric"
+              aria-describedby="llm-request-timeout-hint"
+              placeholder="20"
+              clearable
+            />
+            <p id="llm-request-timeout-hint" class="field-hint">每次 Agent 请求可设为 1–600 秒。留空时使用默认的 20 秒。</p>
+          </label>
+
           <label class="field-row">
             <span>{{ editingProvider ? 'API Key（留空则不覆盖）' : 'API Key' }}</span>
             <el-input
@@ -180,6 +193,7 @@ interface ProviderForm {
   type: LlmProviderType
   model: string
   baseUrl: string
+  requestTimeout: string
   apiKey: string
   description: string
   enabled: boolean
@@ -201,10 +215,13 @@ const form = reactive<ProviderForm>({
   type: 'openai',
   model: 'gpt-4o-mini',
   baseUrl: 'https://api.openai.com/v1',
+  requestTimeout: '',
   apiKey: '',
   description: '',
   enabled: true,
 })
+
+const supportsAgentTimeout = computed(() => ['openai', 'qwen', 'zhipu'].includes(form.type))
 
 const providerTypesText = computed(() => {
   const types = statistics.value?.provider_types ?? []
@@ -242,6 +259,7 @@ function selectProvider(provider: LlmProvider) {
   form.type = provider.type
   form.model = provider.config.model ?? defaultOption(provider.type).defaultModel
   form.baseUrl = provider.config.base_url ?? defaultOption(provider.type).defaultBaseUrl ?? ''
+  form.requestTimeout = provider.config.request_timeout?.toString() ?? ''
   form.apiKey = ''
   form.description = provider.description ?? ''
   form.enabled = provider.enabled
@@ -253,6 +271,7 @@ function resetForm() {
   form.name = ''
   form.model = defaults.defaultModel
   form.baseUrl = defaults.defaultBaseUrl ?? ''
+  form.requestTimeout = ''
   form.apiKey = ''
   form.description = ''
   form.enabled = true
@@ -266,25 +285,38 @@ function applyTypeDefaults() {
 }
 
 async function saveProvider() {
+  const provider = editingProvider.value
   if (!form.name.trim()) {
     ElMessage.warning('请填写 Provider 名称')
     return
   }
-  if (!editingProvider.value && !form.apiKey.trim()) {
+  if (!provider && !form.apiKey.trim()) {
     ElMessage.warning('新增 Provider 需要填写 API Key')
+    return
+  }
+  const timeoutInput = supportsAgentTimeout.value ? form.requestTimeout.trim() : ''
+  const requestTimeout = timeoutInput ? Number(timeoutInput) : null
+  if (requestTimeout !== null && (!/^\d+$/.test(timeoutInput) || requestTimeout < 1 || requestTimeout > 600)) {
+    ElMessage.warning('Agent 请求超时必须是 1–600 秒之间的整数')
     return
   }
 
   saving.value = true
   errorMessage.value = ''
   try {
+    const defaults = defaultOption(form.type)
+    const sameProviderType = provider?.type === form.type
+    const baseUrlUnchanged = sameProviderType && form.baseUrl === (provider.config.base_url ?? defaults.defaultBaseUrl ?? '')
+    const modelUnchanged = sameProviderType && form.model === (provider.config.model ?? defaults.defaultModel)
+    const timeoutChanged = supportsAgentTimeout.value && requestTimeout !== (provider?.config.request_timeout ?? null)
     const config = {
       api_key: form.apiKey,
-      base_url: form.baseUrl || undefined,
-      model: form.model || undefined,
+      base_url: baseUrlUnchanged ? undefined : form.baseUrl || undefined,
+      model: modelUnchanged ? undefined : form.model || undefined,
+      request_timeout: timeoutChanged ? requestTimeout : undefined,
     }
-    if (editingProvider.value) {
-      const updated = await llmApi.updateProvider(editingProvider.value.id, {
+    if (provider) {
+      const updated = await llmApi.updateProvider(provider.id, {
         name: form.name.trim(),
         type: form.type,
         description: form.description.trim(),

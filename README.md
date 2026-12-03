@@ -8,7 +8,7 @@
 
 </div>
 
-Agentic AutoML Platform 是一个面向表格数据建模的机器学习平台，包含 Streamlit Web UI、FastAPI 工作流服务、传统训练/预测流水线、AutoML 调参、LLM Agent、数据库连接、知识检索和 MLOps 漂移监控模块。
+Agentic AutoML Platform 是一个面向表格数据的建模工作台。通过 Vue 上传或复用 CSV 后，EDA、特征策略和 AutoML 三个 Agent 分阶段协作，完成 Optuna 调参、留出集评估和模型登记。Vue 可恢复训练进度，外部 MCP 客户端可凭同一个 `run_id` 查询状态和评估结果。平台还提供手动训练、数据库连接、预测和 MLOps 漂移监控。
 
 ## 当前状态
 
@@ -22,8 +22,9 @@ Agentic AutoML Platform 是一个面向表格数据建模的机器学习平台�
 ```text
 .
 ├── backend/
-│   ├── api/                 # HTTP 路由、请求校验与任务编排
-│   ├── services/            # 共享数据准备、训练评估与推理管线
+│   ├── api/                 # REST 路由、请求校验与 SSE 事件流
+│   ├── mcp/                 # Streamable HTTP 状态与评估查询工具
+│   ├── services/            # 多 Agent 编排、共享训练评估与任务状态
 │   ├── storage/             # 工作流模型产物事务、原子写入与恢复
 │   ├── runtime_state.py     # SQLite 任务状态与有界后台执行器
 │   └── main.py              # 服务装配、鉴权与前端托管
@@ -31,7 +32,7 @@ Agentic AutoML Platform 是一个面向表格数据建模的机器学习平台�
 │   ├── paths.py             # 代码资源与可写产物的统一路径配置
 │   ├── automl/              # Optuna AutoML 优化器
 │   ├── knowledge/           # Neo4j/FAISS/Schema Embedding 知识检索
-│   └── llm/                 # LLM Agent 编排与 Pydantic Schema
+│   └── llm/                 # LLM 调用与 Pydantic 结构化输出
 ├── model_code/              # 训练、预测、预处理、模型工厂、数据库连接
 ├── web_app/                 # Streamlit 应用和页面（迁移期 fallback）
 ├── frontend/                # Vue + TypeScript 前端工作台
@@ -45,11 +46,7 @@ Agentic AutoML Platform 是一个面向表格数据建模的机器学习平台�
 └── model_code/saved/        # 传统训练流水线模型产物
 ```
 
-路由复用 `backend/services/datasets.py` 完成上传、预处理、指标计算和预测；
-工作流产物的发布与异常恢复集中在 `backend/storage/workflow_artifacts.py`。
-底层 `core/`、`model_code/` 不依赖 HTTP 路由。实际使用的 Agent 统一由
-`core/llm/agent_orchestrator.py` 编排，已移除未接入业务的旧 EDA、特征工程及
-数据检索 Agent 原型；仍在使用的传统训练和 Streamlit 回退功能继续保留。
+CSV 工作流由 `backend/services/agent_pipeline.py` 编排，调用 `core/llm/agent_orchestrator.py` 中的各个角色。共享的 `workflow_training.py` 负责划分数据、校验搜索空间、训练和评估。REST、SSE 和 MCP 都通过 `agent_runs.py` 读取持久化运行状态，模型产物由 `backend/storage/workflow_artifacts.py` 事务化发布。手动训练等入口复用 `backend/services/datasets.py` 完成数据准备、指标计算和预测。
 
 代码资源路径固定于仓库；可写目录由 `ML_ARTIFACT_ROOT` 控制，默认仍在仓库内。
 传统训练默认统一写入 `model_code/saved/`，预测结果写入 `output/`，不再随启动目录变化。
@@ -144,7 +141,8 @@ export ML_RUNTIME_STATE_DIR=/path/to/runtime_state
 - 模型训练：分类支持 LightGBM、XGBoost、CatBoost、随机森林和逻辑回归；回归支持 LightGBM、XGBoost、CatBoost、随机森林和线性回归。
 - 预测输出：加载训练摘要和 schema-v3 模型产物；分类使用训练阈值，回归直接返回连续浮点预测值。
 - AutoML：基于 Optuna TPE 进行贝叶斯调参和模型选择，并按任务类型选择指标及优化方向。已合并历史「自动迭代」的三项增强能力（均可选）：平台期早停（连续 N 轮改进不足阈值即停止搜索）、特征选择（随机森林重要性 + 中位数阈值，作为 Pipeline 一环逐折拟合，选择器随模型产物持久化，训练/推理一致）、智能采样（二分类负样本降采样，只作用训练集，测试集保持原始分布）。
-- Agent 工作流：自然语言取数、结构化特征策略生成、SSE 训练进度推送、在线预测。
+- 多 Agent 建模。以 CSV 为入口，依次生成 EDA 诊断、特征策略和 AutoML 配置，再训练、评估并登记模型。SSE 支持断线续看。
+- MCP 接入。通过同一个 `run_id` 只读查询建模状态、模型 ID 和留出集指标。
 - 数据库连接：支持 SQLite、MySQL、PostgreSQL 等常见数据库连接与查询构建。
 - 知识检索：提供 Neo4j 图谱、FAISS 向量索引和 Schema Embedding 组件。
 - MLOps：支持数值与类别特征的 PSI 数据漂移检测、基线保存、巡检日志和重训触发接口；每日巡检调度器已内置，但线上数据源接入前为占位实现（见「已知注意事项」）。
@@ -159,8 +157,7 @@ export ML_RUNTIME_STATE_DIR=/path/to/runtime_state
 信息，Agent 工作流则在训练进度与完成结果中返回这些信息。当前不提供上传前任务类型预检。
 
 需要覆盖自动判断时，可显式选择二分类、多分类或回归。显式回归允许目标列是可转换为有限
-数值的内容；无法转换、包含无穷值，或选择了与最终任务类型不兼容的算法和指标时，API 会在
-任务入队前返回 HTTP 422。显式选择不会静默回退到另一个任务类型。
+数值的内容。手动训练和独立 AutoML 会在入队前校验兼容性。CSV Agent 工作流在后台校验目标值、划分与交叉验证可行性，并保存失败原因供页面查询。
 
 回归目前支持以下五种算法：
 
@@ -175,10 +172,7 @@ export ML_RUNTIME_STATE_DIR=/path/to/runtime_state
 `rmse`、`mae` 或 `r2`。保存后的 schema-v3 产物会保留最终任务类型和指标方向，
 模型注册表及后续预测不会重新推断任务类型。
 
-Agent 工作流在 Step 1 即将数据划分为训练分区（75%）与保留集（holdout，25%），EDA、
-特征策略与交叉验证优化只接触训练分区。`best_metric`/`best_value` 是训练分区上的交叉验证
-优化结果；最终 `metrics` 中的 RMSE、MAE 和 R² 来自仅在训练分区拟合的模型在保留集上的
-一次性评估，并以 `metrics_evaluation.scope=holdout` 标记，可视为独立测试表现。
+CSV Agent 工作流先划分 75% 的训练集和 25% 的留出集。EDA、特征策略校验和交叉验证使用训练集，预处理在每个训练折内拟合。`best_metric` 和 `best_value` 记录交叉验证结果。选定模型后在训练集重拟合，再计算留出集的 `metrics`，以 `metrics_evaluation.scope=holdout` 标记。
 
 在 Vue 工作台中，可从“手动训练”或“AutoML”上传 CSV，选择目标列，将任务类型保留为
 “自动识别”或改为“回归”，再选择兼容算法并启动任务。等任务完成并保存模型后，可在
@@ -232,6 +226,31 @@ run(
 - 可选预处理规则：缺失值、异常值、编码、标准化等
 
 ## FastAPI Agent 工作流
+
+在 Vue 的「Agent 工作流」页面，可以上传 CSV，或输入「数据管理」中已上传的 `dataset_id`。选好目标列和训练参数后提交，页面会显示 EDA、特征策略、AutoML 配置、训练和留出集评估阶段。刷新后会重新打开上一次运行，也可以用 `run_id` 查询其他运行。未配置可用的 LLM 时，Agent 会使用规则生成建议。
+
+特征策略根据训练分区校验日期提取动作。月份、星期等类别列会使用规则编码，有效日期列保留日期提取。AutoML 按候选模型校验参数范围，保留有效设置，为缺少可变范围的可调模型补上规则搜索空间。搜索沿用提交运行时设定的 Trial 预算。
+
+在「大模型配置」中编辑 Ollama 对应的 OpenAI 兼容供应商，可以设置每次 Agent 模型请求的超时（1–600 秒）。留空使用默认的 20 秒。配置在下一次建模运行时生效。
+
+- `POST /api/agent-runs` 接受 `dataset_id`、`target_col` 及可选的 `problem_type`、`n_trials`、`cv_folds`，返回 `run_id`。重复提交同一组参数时可复用同一个 UUID 格式的 `Idempotency-Key`。
+- `GET /api/agent-runs/{run_id}` 查询运行与评估结果。`GET /api/agent-runs/{run_id}/events?cursor=0` 订阅事件，重连时把 `cursor` 设为最后收到的事件序号。`POST /api/agent-runs/{run_id}/cancel` 取消当前运行。
+- MCP 客户端使用 Streamable HTTP 连接 `http://127.0.0.1:8000/api/mcp`。传入同一个 `run_id` 调用 `get_run_status` 或 `get_run_summary`。配置了 `API_KEY` 时，客户端随请求发送 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`。使用自定义域名时，将实际服务主机加入 `MCP_ALLOWED_HOSTS`。
+
+首版在单个 FastAPI 进程内执行后台训练。运行事件与已完成的评估结果会持久化。服务重启后可查询历史运行，重启中断的训练需要重新提交。
+
+### 本地配对验证
+
+在一份 22,500 行的二分类 CSV 上，用 5 个随机种子做分层划分。每组两边共享训练集、5,625 行留出集和 3 个交叉验证折，均在实验配置里排除 `duration`，各完成 10 次搜索。复跑时复用已保存的策略，CV 和 Optuna 种子固定为 42。
+
+| 对照条件 | 规则版平均 ROC AUC | 修正后的 LLM 版平均 ROC AUC | LLM − 规则 |
+| --- | ---: | ---: | ---: |
+| 各自使用原有候选模型和搜索配置 | 0.80962 | 0.80447 | −0.00515 |
+| 固定 LightGBM，共用规则搜索空间 | 0.80919 | 0.80986 | +0.00067 |
+
+完整方案的对照中，规则版在 5 组里都领先。固定 LightGBM 后，两边使用相同的 10 个学习率，LLM 特征领先 3 组，规则特征领先 2 组。各组留出样本部分重叠，这些数字描述的是这份 CSV 上对数据划分的敏感性。
+
+### 自然语言取数演示
 
 典型调用顺序：
 
@@ -324,4 +343,4 @@ docker compose --profile training up trainer
 <sub>© 2026 溯算编程（susuancode）· Agentic AutoML Platform</sub>
 </div>
 
-Last Updated: 2026-11-02
+更新于 2026-12-03

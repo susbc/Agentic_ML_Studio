@@ -3,7 +3,7 @@
     <div class="section-heading workflow-heading">
       <div>
         <h2>Agent 工作流</h2>
-        <p>按步骤执行自然语言取数、特征策略生成、AutoML 训练和在线预测，后续步骤会受前置状态约束。</p>
+        <p>从 CSV 启动多智能体建模，或通过分步工作流执行自然语言取数、训练和在线预测。</p>
       </div>
       <div class="heading-actions">
         <el-button
@@ -19,6 +19,8 @@
         </el-button>
       </div>
     </div>
+
+    <AgentRunPanel />
 
     <el-alert v-if="infoMessage" type="info" :title="infoMessage" show-icon :closable="true" @close="infoMessage = ''" />
     <el-alert
@@ -255,6 +257,7 @@ import {
   type WorkflowTrainEvent,
 } from '@/api/workflow'
 import type { ProblemSpec, ProblemType } from '@/api/problem'
+import AgentRunPanel from './AgentRunPanel.vue'
 
 const retrieveForm = reactive({
   user_query: '查询所有司机订单数据，并包含司机年龄和城市信息',

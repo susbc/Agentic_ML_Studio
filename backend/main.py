@@ -26,6 +26,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
+from backend.api.agent_runs import router as agent_runs_router
 from backend.api.workflow import router as workflow_router
 from backend.api.mlops import router as mlops_router
 from backend.api.automl import router as automl_router
@@ -40,6 +41,8 @@ from backend.api.intent import router as intent_router
 from backend.api.update import router as update_router
 from backend.api.automl import prune_automl_runtime, recover_interrupted_automl_jobs
 from backend.api.training import prune_training_runtime, recover_interrupted_training_jobs
+from backend.mcp.server import MCP_PATH, agent_mcp_app, agent_mcp_lifespan
+from backend.services.agent_runs import recover_interrupted_agent_runs
 from backend.storage.workflow_artifacts import iter_visible_workflow_artifacts
 from backend.scheduler import start_scheduler, stop_scheduler
 from core.paths import ARTIFACT_ROOT
@@ -91,6 +94,7 @@ async def lifespan(app: FastAPI):
         # Reconcile any Agent workflow artifact transaction that was interrupted
         # between durable publication and its completed-state commit.
         list(iter_visible_workflow_artifacts(ARTIFACT_ROOT))
+        interrupted += recover_interrupted_agent_runs()
         if interrupted:
             print(f"已恢复 {interrupted} 个中断任务的持久化状态")
         try:
@@ -108,16 +112,16 @@ async def lifespan(app: FastAPI):
     start_scheduler()
     print()
 
-    # 桌面打包 §5.4：后台 GitHub Releases 更新检查（幂等，UPDATE_CHECK_ENABLED 可禁用）
-    start_update_checker()
-
-    yield
-    
-    # 关闭后
-    print("\n" + "=" * 60)
-    print("🛑 正在关闭 MLOps 后台监控任务...")
-    print("=" * 60)
-    stop_scheduler()
+    try:
+        # 桌面打包 §5.4：后台 GitHub Releases 更新检查（幂等，UPDATE_CHECK_ENABLED 可禁用）
+        start_update_checker()
+        async with agent_mcp_lifespan(app):
+            yield
+    finally:
+        print("\n" + "=" * 60)
+        print("🛑 正在关闭 MLOps 后台监控任务...")
+        print("=" * 60)
+        stop_scheduler()
 
 
 app = FastAPI(
@@ -222,6 +226,8 @@ app.include_router(database_router)
 app.include_router(training_router)
 app.include_router(intent_router)
 app.include_router(update_router)
+app.include_router(agent_runs_router)
+app.add_route(MCP_PATH, agent_mcp_app, name="agent-mcp", include_in_schema=False)
 
 
 @app.get("/")

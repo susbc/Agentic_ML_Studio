@@ -2,6 +2,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import { describe, expect, it, vi } from 'vitest'
 
+import type { LlmProviderConfig, LlmProviderType } from '@/api/llm'
 import AutoMLView from './automl/views/AutoMLView.vue'
 import AgentWorkflowView from './agent-workflow/views/AgentWorkflowView.vue'
 import AiAnalysisView from './ai-analysis/views/AiAnalysisView.vue'
@@ -15,7 +16,12 @@ const llmMocks = vi.hoisted(() => ({
     type: input.type,
     enabled: input.enabled,
     is_active: false,
-    config: { model: 'qwen-plus', api_key_masked: 'sk-...cret', has_api_key: true },
+    config: {
+      model: (input.config as LlmProviderConfig | undefined)?.model,
+      api_key_masked: 'sk-...cret',
+      has_api_key: true,
+      request_timeout: (input.config as LlmProviderConfig | undefined)?.request_timeout ?? undefined,
+    },
   })),
 }))
 
@@ -33,7 +39,7 @@ vi.mock('@/api/llm', () => ({
           type: 'openai',
           enabled: true,
           is_active: true,
-          config: { model: 'gpt-4o-mini', api_key_masked: 'sk-...cret', has_api_key: true },
+          config: { api_key_masked: 'sk-...cret', has_api_key: true },
         },
       ],
       active_provider: null,
@@ -130,8 +136,43 @@ describe('frontend interaction regressions', () => {
       'p1',
       expect.objectContaining({
         type: 'qwen',
+        config: expect.objectContaining({ base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' }),
       }),
     )
+  })
+
+  it('changes and clears the Agent timeout without sending defaults or stored keys', async () => {
+    llmMocks.updateProvider.mockClear()
+    const wrapper = mount(LlmConfigView, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+    const timeout = wrapper.get<HTMLInputElement>('input[data-testid="llm-provider-request-timeout-input"]')
+    const key = wrapper.get<HTMLInputElement>('input[data-testid="llm-provider-api-key-input"]')
+    const model = wrapper.get<HTMLInputElement>('input[data-testid="llm-provider-model-input"]')
+    expect(timeout.element.value).toBe('')
+    expect(key.element.value).toBe('')
+    expect(model.element.value).toBe('gpt-4o-mini')
+
+    await timeout.setValue('601')
+    await wrapper.get('form').trigger('submit')
+    expect(llmMocks.updateProvider).not.toHaveBeenCalled()
+
+    await timeout.setValue('180')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(llmMocks.updateProvider).toHaveBeenLastCalledWith('p1', expect.objectContaining({
+      config: expect.objectContaining({ api_key: '', base_url: undefined, model: undefined, request_timeout: 180 }),
+    }))
+    expect(timeout.element.value).toBe('180')
+    expect(key.element.value).toBe('')
+    expect(wrapper.text()).toContain('sk-...cret')
+
+    await timeout.setValue('')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(llmMocks.updateProvider).toHaveBeenLastCalledWith('p1', expect.objectContaining({
+      config: expect.objectContaining({ api_key: '', base_url: undefined, model: undefined, request_timeout: null }),
+    }))
+    wrapper.unmount()
   })
 
   it('shows the complete LLM provider create form', async () => {
@@ -140,6 +181,7 @@ describe('frontend interaction regressions', () => {
 
     const vm = wrapper.vm as unknown as {
       startCreate: () => void
+      form: { type: LlmProviderType }
     }
     vm.startCreate()
     await wrapper.vm.$nextTick()
@@ -148,8 +190,15 @@ describe('frontend interaction regressions', () => {
     expect(wrapper.find('[data-testid="llm-provider-type-select"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="llm-provider-model-input"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="llm-provider-base-url-input"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="llm-provider-request-timeout-input"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="llm-provider-api-key-input"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="llm-provider-description-input"]').exists()).toBe(true)
+
+    for (const type of ['anthropic', 'baidu', 'qwen', 'zhipu'] as const) {
+      vm.form.type = type
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('[data-testid="llm-provider-request-timeout-input"]').exists()).toBe(type === 'qwen' || type === 'zhipu')
+    }
   })
 
   it('makes workflow status refresh and model list actions visible', async () => {

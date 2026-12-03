@@ -19,7 +19,6 @@ API 端点:
 import os
 import json
 import uuid
-import hashlib
 import joblib
 import asyncio
 import logging
@@ -45,26 +44,35 @@ from core.automl.problem_spec import (
     ProblemSpec,
     ProblemSpecError,
     ProblemType,
-    resolve_metric,
     resolve_problem_spec,
     validate_cv,
     validate_train_test_split,
 )
-from model_code.feature_executor import FeatureEngineeringTransformer
-from core.automl.automl_optimizer import AutoMLOptimizer, OptimizationCancelled
-from core.llm.agent_schemas import FeatureAction, FeatureStrategy
+from core.automl.automl_optimizer import OptimizationCancelled
+from core.llm.agent_schemas import FeatureStrategy
 
-from backend.services.datasets import compute_classification_metrics, compute_regression_metrics, predict_with_artifact
+from backend.services.datasets import predict_with_artifact
+from backend.services.workflow_training import (
+    _agent_visible_eda,
+    _build_workflow_eda_summary,
+    _build_workflow_partition,
+    _coordinate_automl_config,
+    _partition_provenance_id,
+    _validate_workflow_partition,
+    _with_residual_categorical_encoding,
+    _workflow_dataset_fingerprint as _workflow_dataset_fingerprint,
+    WORKFLOW_HOLDOUT_SIZE,
+    WORKFLOW_SELECTION_SCHEMA_VERSION,
+    WorkflowTrainingContext,
+    fit_workflow_model,
+)
 from backend.storage.workflow_artifacts import (
     artifact_transaction_lock,
-    begin_artifact_transaction,
-    cleanup_artifact_transaction,
+    commit_staged_workflow_artifact,
     committed_completed_state,
     iter_visible_workflow_artifact_paths,
-    publish_staged_artifact,
     reconcile_workflow_artifact_paths,
     stage_workflow_artifact,
-    update_transaction_stage,
     workflow_transaction_paths,
     write_json_atomic,
 )
@@ -80,14 +88,11 @@ router = APIRouter(prefix="/api/workflow", tags=["Agentic AutoML Workflow"])
 # 线程池：专门用来跑阻塞的 ML 训练任务
 executor_pool = ThreadPoolExecutor(max_workers=4)
 
-TASK_ID_PATTERN = re.compile(r"^task_[a-f0-9]{8}$")
+TASK_ID_PATTERN = re.compile(r"^task_(?:[a-f0-9]{8}|[a-f0-9]{32})$")
 # 基于项目根目录（而非 CWD），从任意目录启动服务都能定位同一份数据
 OUTPUT_DIR = PROJECT_ROOT / "output"
 SAVED_DIR = PROJECT_ROOT / "saved"
-WORKFLOW_HOLDOUT_SIZE = 0.25
-WORKFLOW_RANDOM_STATE = 42
 WORKFLOW_PARTITION_FILENAME = "workflow_partition.json"
-WORKFLOW_SELECTION_SCHEMA_VERSION = 2
 
 
 class StaleWorkflowRun(RuntimeError):
@@ -176,26 +181,18 @@ def _commit_completed_run(
                 and current_state.get("status") == "completed"
             ):
                 previous_completed_state = dict(current_state)
-            journal = begin_artifact_transaction(
+
+            def commit_state() -> None:
+                _write_workflow_state(task_id, {"run_id": run_id, **completed_state})
+                active_workflow_runs.pop(task_id, None)
+
+            commit_staged_workflow_artifact(
                 paths,
                 run_id,
                 previous_completed_state,
+                lambda: _require_current_run(task_id, run_id),
+                commit_state,
             )
-            _require_current_run(task_id, run_id)
-            journal = publish_staged_artifact(paths, journal)
-            _require_current_run(task_id, run_id)
-            _write_workflow_state(task_id, {"run_id": run_id, **completed_state})
-            active_workflow_runs.pop(task_id, None)
-            try:
-                update_transaction_stage(paths, journal, "state_committed")
-                cleanup_artifact_transaction(paths)
-            except Exception:
-                logger.warning(
-                    "延迟清理工作流 artifact 事务 task_id=%s run_id=%s",
-                    task_id,
-                    run_id,
-                    exc_info=True,
-                )
     except Exception:
         with artifact_transaction_lock:
             _reconcile_task_artifact(task_id)
@@ -328,186 +325,6 @@ def _write_workflow_json(path: Path, payload: Dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _build_workflow_eda_summary(
-    train_frame: pd.DataFrame,
-    target_col: str,
-    *,
-    partition: Dict[str, Any],
-    source_rows: int,
-    user_query: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Build Agent-visible statistics exclusively from the persisted training partition."""
-    features: Dict[str, Dict[str, Any]] = {}
-    for column in train_frame.columns:
-        values = train_frame[column]
-        stats: Dict[str, Any] = {
-            "type": str(values.dtype),
-            "null_rate": float(values.isnull().mean()),
-            "unique_values": int(values.nunique()),
-        }
-        if pd.api.types.is_numeric_dtype(values):
-            stats["mean"] = float(values.mean())
-            stats["std"] = float(values.std())
-        features[column] = stats
-    summary: Dict[str, Any] = {
-        "rows": int(len(train_frame)),
-        "source_rows": int(source_rows),
-        "columns": int(len(train_frame.columns)),
-        "target": target_col,
-        "features": features,
-        "evaluation_scope": "train_partition",
-        "schema_version": WORKFLOW_SELECTION_SCHEMA_VERSION,
-        "dataset_fingerprint": partition["dataset_fingerprint"],
-        "provenance_id": partition["provenance_id"],
-        "requested_type": partition["requested_type"],
-        "resolved_type": partition["resolved_type"],
-        "split_semantics": partition["split_semantics"],
-    }
-    if user_query:
-        summary["user_query"] = user_query
-    return summary
-
-
-def _agent_visible_eda(summary: Dict[str, Any]) -> Dict[str, Any]:
-    """Keep provenance persisted but out of the statistical Agent prompt."""
-    return {
-        key: value
-        for key, value in summary.items()
-        if key not in {"dataset_fingerprint", "provenance_id"}
-    }
-
-
-def _workflow_dataset_fingerprint(frame: pd.DataFrame, target_col: str) -> str:
-    """Hash ordered schema and values so same-shape replacement/reordering is detectable."""
-    schema = {
-        "target": target_col,
-        "columns": [str(column) for column in frame.columns],
-        "dtypes": [str(dtype) for dtype in frame.dtypes],
-        "rows": int(len(frame)),
-    }
-    digest = hashlib.sha256(
-        json.dumps(schema, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    )
-    row_hashes = pd.util.hash_pandas_object(frame, index=True).to_numpy(dtype="uint64")
-    digest.update(row_hashes.tobytes())
-    return digest.hexdigest()
-
-
-def _partition_provenance_id(partition: Dict[str, Any]) -> str:
-    identity = {
-        key: partition[key]
-        for key in (
-            "schema_version",
-            "dataset_fingerprint",
-            "target",
-            "row_count",
-            "requested_type",
-            "resolved_type",
-            "split_semantics",
-            "stratified",
-            "holdout_size",
-            "random_state",
-            "train_positions",
-            "holdout_positions",
-        )
-    }
-    return hashlib.sha256(
-        json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-
-
-def _build_workflow_partition(
-    frame: pd.DataFrame, target_col: str, problem_type: Optional[str]
-) -> Dict[str, Any]:
-    """Build a deterministic partition for neutral or already-resolved task semantics."""
-    from sklearn.model_selection import train_test_split
-
-    valid_positions = np.flatnonzero(frame[target_col].notna()).tolist()
-    target = frame.iloc[valid_positions][target_col]
-    if problem_type is None:
-        requested_type = None
-        resolved_type = None
-        split_semantics = "type_neutral"
-        stratify = None
-    else:
-        spec = resolve_problem_spec(target, target_col, problem_type)
-        validate_train_test_split(spec, target, WORKFLOW_HOLDOUT_SIZE)
-        requested_type = spec.requested_type.value
-        resolved_type = spec.resolved_type.value
-        stratify = target if spec.resolved_type != ProblemType.REGRESSION else None
-        split_semantics = "stratified" if stratify is not None else "random"
-    train_positions, holdout_positions = train_test_split(
-        valid_positions,
-        test_size=WORKFLOW_HOLDOUT_SIZE,
-        random_state=WORKFLOW_RANDOM_STATE,
-        stratify=stratify,
-    )
-    partition: Dict[str, Any] = {
-        "schema_version": WORKFLOW_SELECTION_SCHEMA_VERSION,
-        "dataset_fingerprint": _workflow_dataset_fingerprint(frame, target_col),
-        "target": target_col,
-        "row_count": int(len(frame)),
-        "requested_type": requested_type,
-        "resolved_type": resolved_type,
-        "split_semantics": split_semantics,
-        "stratified": stratify is not None,
-        "holdout_size": WORKFLOW_HOLDOUT_SIZE,
-        "random_state": WORKFLOW_RANDOM_STATE,
-        "train_positions": [int(position) for position in train_positions],
-        "holdout_positions": [int(position) for position in holdout_positions],
-    }
-    partition["provenance_id"] = _partition_provenance_id(partition)
-    return partition
-
-
-def _validate_workflow_partition(
-    partition: Dict[str, Any],
-    frame: pd.DataFrame,
-    target_col: str,
-    problem_type: Optional[str] = None,
-) -> tuple[list[int], list[int]]:
-    """Validate persisted positional assignment before any Agent-visible statistics are read."""
-    train_positions = partition.get("train_positions")
-    holdout_positions = partition.get("holdout_positions")
-    if (
-        partition.get("schema_version") != WORKFLOW_SELECTION_SCHEMA_VERSION
-        or partition.get("target") != target_col
-        or partition.get("row_count") != len(frame)
-        or partition.get("dataset_fingerprint") != _workflow_dataset_fingerprint(frame, target_col)
-        or partition.get("holdout_size") != WORKFLOW_HOLDOUT_SIZE
-        or partition.get("random_state") != WORKFLOW_RANDOM_STATE
-        or partition.get("provenance_id") != _partition_provenance_id(partition)
-        or not isinstance(train_positions, list)
-        or not isinstance(holdout_positions, list)
-        or not all(type(position) is int for position in [*train_positions, *holdout_positions])
-    ):
-        raise ValueError("工作流数据分区指纹或元数据无效")
-    train_set = set(train_positions)
-    holdout_set = set(holdout_positions)
-    valid_positions = set(np.flatnonzero(frame[target_col].notna()).tolist())
-    if (
-        len(train_set) != len(train_positions)
-        or len(holdout_set) != len(holdout_positions)
-        or train_set & holdout_set
-        or train_set | holdout_set != valid_positions
-    ):
-        raise ValueError("工作流数据分区行号无效")
-    if problem_type is not None:
-        target = frame.iloc[sorted(valid_positions)][target_col]
-        spec = resolve_problem_spec(target, target_col, problem_type)
-        expected_semantics = (
-            "random" if spec.resolved_type == ProblemType.REGRESSION else "stratified"
-        )
-        if (
-            partition.get("requested_type") != spec.requested_type.value
-            or partition.get("resolved_type") != spec.resolved_type.value
-            or partition.get("split_semantics") != expected_semantics
-            or partition.get("stratified") != (expected_semantics == "stratified")
-        ):
-            raise ValueError("工作流数据分区任务语义不一致")
-    return train_positions, holdout_positions
-
-
 def _load_or_create_workflow_partition(
     task_dir: Path,
     frame: pd.DataFrame,
@@ -619,280 +436,6 @@ def recommend_automl_config(data_features: Dict[str, Any], scenario: str) -> Dic
         logger.exception("AutoML Agent 调用失败，使用任务感知规则配置")
         return AutoMLAgent().generate_config(data_features, scenario)
 
-
-def _coordinate_automl_config(
-    suggested: Dict[str, Any], spec: ProblemSpec, n_trials: int
-) -> tuple[Dict[str, Any], Optional[str], list[Dict[str, Any]]]:
-    """Reconcile advisory LLM output with the canonical resolved problem spec."""
-    resolved_type = spec.resolved_type.value
-    suggested_type = suggested.get("task_type")
-    corrections: list[Dict[str, Any]] = []
-
-    if suggested_type != resolved_type:
-        corrections.append(
-            {
-                "field": "task_type",
-                "suggested": suggested_type,
-                "resolved": resolved_type,
-                "reason": "Agent 建议不能覆盖规范任务类型",
-            }
-        )
-
-    suggested_metric = suggested.get("optimization_metric")
-    try:
-        metric = resolve_metric(spec, suggested_metric)
-    except Exception:
-        metric = resolve_metric(spec, "auto")
-        corrections.append(
-            {
-                "field": "optimization_metric",
-                "suggested": suggested_metric,
-                "resolved": metric,
-                "reason": "指标与规范任务类型不兼容",
-            }
-        )
-
-    raw_candidates = suggested.get("candidate_models")
-    if not isinstance(raw_candidates, list):
-        raw_candidates = []
-    candidates = []
-    for model_name in raw_candidates:
-        if model_name in spec.algorithms:
-            if model_name not in candidates:
-                candidates.append(model_name)
-        else:
-            corrections.append(
-                {
-                    "field": "candidate_models",
-                    "suggested": model_name,
-                    "resolved": None,
-                    "reason": "模型与规范任务类型不兼容，已移除",
-                }
-            )
-
-    if not candidates:
-        baseline = "linear_regression" if spec.resolved_type == ProblemType.REGRESSION else "random_forest"
-        candidates = [baseline]
-        corrections.append(
-            {
-                "field": "candidate_models",
-                "suggested": raw_candidates,
-                "resolved": candidates,
-                "reason": "没有兼容候选模型，使用确定性基线",
-            }
-        )
-
-    suggested_spaces = suggested.get("search_spaces")
-    if not isinstance(suggested_spaces, dict):
-        suggested_spaces = {}
-    if suggested_type != resolved_type:
-        search_spaces = {model_name: {} for model_name in candidates}
-        if suggested_spaces:
-            corrections.append(
-                {
-                    "field": "search_spaces",
-                    "suggested": suggested_spaces,
-                    "resolved": search_spaces,
-                    "reason": "Agent 任务类型不匹配，丢弃可能不兼容的搜索参数",
-                }
-            )
-    else:
-        search_spaces = {}
-        for model_name in candidates:
-            safe_space, space_corrections = _validate_search_space(
-                model_name,
-                resolved_type,
-                suggested_spaces.get(model_name, {}),
-            )
-            search_spaces[model_name] = safe_space
-            corrections.extend(space_corrections)
-    return (
-        {
-            "task_type": resolved_type,
-            "optimization_metric": metric,
-            "candidate_models": candidates,
-            "n_trials": n_trials,
-            "search_spaces": search_spaces,
-            "rationale": suggested.get("rationale", ""),
-        },
-        suggested_type,
-        corrections,
-    )
-
-
-def _validate_search_space(
-    model_name: str, resolved_type: str, search_space: Any
-) -> tuple[Dict[str, Any], list[Dict[str, Any]]]:
-    """Drop rules outside the estimator's canonical safe tuning domain."""
-    from model_code.model_factory import ModelFactory
-
-    corrections: list[Dict[str, Any]] = []
-    if not isinstance(search_space, dict):
-        return {}, [
-            {
-                "field": f"search_spaces.{model_name}",
-                "suggested": search_space,
-                "resolved": {},
-                "reason": "搜索空间必须是参数到规则的对象",
-            }
-        ]
-
-    parameter_domains = dict(ModelFactory.get_param_grid(model_name))
-    if model_name == "catboost":
-        parameter_domains["n_estimators"] = parameter_domains["iterations"]
-        if resolved_type != ProblemType.REGRESSION.value:
-            parameter_domains["auto_class_weights"] = ["Balanced", "SqrtBalanced"]
-    if (
-        model_name in {"lightgbm", "xgboost"}
-        and resolved_type != ProblemType.REGRESSION.value
-    ):
-        # This parameter is task-specific and therefore is not in the shared
-        # factory grid.  The bounds admit the documented Agent suggestions
-        # while excluding non-positive or unbounded estimator inputs.
-        parameter_domains["scale_pos_weight"] = [1e-6, 1e6]
-
-    safe_space: Dict[str, Any] = {}
-    for param_name, rule in search_space.items():
-        field = f"search_spaces.{model_name}.{param_name}"
-        domain = parameter_domains.get(param_name)
-        reason = _search_rule_error(param_name, rule, parameter_domains)
-        if reason is None:
-            safe_rule = dict(rule)
-            if safe_rule["type"] == "categorical" and _is_integer_domain(domain):
-                safe_rule["choices"] = [int(value) for value in safe_rule["choices"]]
-            safe_space[param_name] = safe_rule
-        else:
-            corrections.append(
-                {
-                    "field": field,
-                    "suggested": rule,
-                    "resolved": None,
-                    "reason": reason,
-                }
-            )
-    return safe_space, corrections
-
-
-def _search_rule_error(
-    param_name: str, rule: Any, parameter_domains: Dict[str, Any]
-) -> Optional[str]:
-    if param_name not in parameter_domains:
-        return "参数不受该任务对应的 estimator 支持，已移除"
-    if not isinstance(rule, dict):
-        return "搜索规则必须是对象，已移除"
-    rule_type = rule.get("type")
-    if rule_type not in {"int", "float", "loguniform", "categorical"}:
-        return "搜索规则类型无效，已移除"
-    if rule_type == "categorical":
-        choices = rule.get("choices")
-        if not isinstance(choices, list) or not choices:
-            return "categorical 规则必须提供非空 choices，已移除"
-        return _categorical_domain_error(choices, parameter_domains[param_name])
-
-    if _is_integer_domain(parameter_domains[param_name]) and rule_type != "int":
-        return "整数 estimator 参数只支持 int 或整数 categorical 规则，已移除"
-
-    low = rule.get("low")
-    high = rule.get("high")
-    if rule_type == "int":
-        valid_bounds = (
-            isinstance(low, int)
-            and not isinstance(low, bool)
-            and isinstance(high, int)
-            and not isinstance(high, bool)
-        )
-    else:
-        valid_bounds = (
-            isinstance(low, (int, float))
-            and not isinstance(low, bool)
-            and isinstance(high, (int, float))
-            and not isinstance(high, bool)
-            and np.isfinite(low)
-            and np.isfinite(high)
-        )
-    if not valid_bounds or low > high:
-        return "数值搜索规则必须提供有效且有序的 low/high，已移除"
-    if rule_type == "loguniform" and low <= 0:
-        return "loguniform 的 low 必须大于 0，已移除"
-    domain_error = _numeric_domain_error(low, high, parameter_domains[param_name])
-    if domain_error is not None:
-        return domain_error
-    return None
-
-
-def _canonical_domain_values(domain: Any) -> list[Any]:
-    """Normalize ModelFactory grids without weakening numpy scalar checks."""
-    if isinstance(domain, np.ndarray):
-        return domain.tolist()
-    if isinstance(domain, (list, tuple)):
-        return list(domain)
-    return [domain]
-
-
-def _is_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float, np.integer, np.floating))
-        and not isinstance(value, (bool, np.bool_))
-        and bool(np.isfinite(value))
-    )
-
-
-def _is_integer_domain(domain: Any) -> bool:
-    supported = _canonical_domain_values(domain)
-    return bool(supported) and all(
-        _is_finite_number(value) and float(value).is_integer()
-        for value in supported
-    )
-
-
-def _categorical_domain_error(choices: list[Any], domain: Any) -> Optional[str]:
-    supported = _canonical_domain_values(domain)
-    if supported and all(_is_finite_number(value) for value in supported):
-        lower, upper = min(supported), max(supported)
-        integer_domain = _is_integer_domain(domain)
-        if all(
-            _is_finite_number(choice) and lower <= choice <= upper
-            and (not integer_domain or float(choice).is_integer())
-            for choice in choices
-        ):
-            return None
-    elif all(any(choice == value for value in supported) for choice in choices):
-        return None
-    return "categorical choices 超出该 estimator 的安全支持域，已移除"
-
-
-def _numeric_domain_error(low: Any, high: Any, domain: Any) -> Optional[str]:
-    supported = _canonical_domain_values(domain)
-    if not supported or not all(_is_finite_number(value) for value in supported):
-        return "数值规则不适用于该 estimator 参数，已移除"
-    if low < min(supported) or high > max(supported):
-        return "low/high 超出该 estimator 的安全支持域，已移除"
-    return None
-
-
-def _with_residual_categorical_encoding(
-    df: pd.DataFrame, target_col: str, strategy: FeatureStrategy
-) -> FeatureStrategy:
-    """Ensure workflow estimators receive numeric features and inference reuses the encoding."""
-    handled = {
-        action.column
-        for action in strategy.actions
-        if action.action == "drop" or action.action.endswith("_encode")
-    }
-    automatic = [
-        FeatureAction(
-            column=column,
-            action="frequency_encode",
-            reason="工作流为残留类别特征应用确定性无监督编码",
-        )
-        for column in df.columns
-        if column != target_col
-        and column not in handled
-        and (str(df[column].dtype) == "object" or "category" in str(df[column].dtype))
-    ]
-    if not automatic:
-        return strategy
-    return FeatureStrategy(actions=[*strategy.actions, *automatic])
 
 # ==================== 请求体定义 ====================
 
@@ -1125,24 +668,6 @@ async def generate_features(req: FeatureGenerationRequest):
 # ==================== 步骤 3: 训练 + SSE 推送 ====================
 
 
-@dataclass
-class WorkflowTrainingContext:
-    task_id: str
-    task_dir: Path
-    clean_frame: pd.DataFrame
-    target_col: str
-    strategy: FeatureStrategy
-    execution_strategy: FeatureStrategy
-    eda_summary: Dict[str, Any]
-    spec: ProblemSpec
-    X_train: pd.DataFrame
-    X_holdout: pd.DataFrame
-    y_train: pd.Series
-    y_holdout: pd.Series
-    train_frame: pd.DataFrame
-    cv_folds: int
-
-
 def _workflow_detail(status_code: int, code: str, field: str, message: str) -> HTTPException:
     return HTTPException(
         status_code=status_code,
@@ -1273,7 +798,6 @@ def _prepare_workflow_training(
 
     train_frame = frame.iloc[current_train_positions].copy()
     holdout_frame = frame.iloc[current_holdout_positions].copy()
-    clean_frame = pd.concat([train_frame, holdout_frame]).sort_index()
 
     X_train = train_frame.drop(columns=[target_col])
     X_holdout = holdout_frame.drop(columns=[target_col])
@@ -1297,11 +821,7 @@ def _prepare_workflow_training(
     _write_workflow_json(eda_path, eda_summary)
     execution_strategy = _with_residual_categorical_encoding(train_frame, target_col, strategy)
     return WorkflowTrainingContext(
-        task_id=task_id,
-        task_dir=task_dir,
-        clean_frame=clean_frame,
         target_col=target_col,
-        strategy=strategy,
         execution_strategy=execution_strategy,
         eda_summary=eda_summary,
         spec=spec,
@@ -1387,32 +907,6 @@ async def train_stream(
                 agent_corrections,
             )
 
-            # 标签编码只 fit train；holdout 仅 transform。
-            if spec.resolved_type == ProblemType.REGRESSION:
-                label_encoder = None
-                y_train = pd.Series(
-                    pd.to_numeric(context.y_train, errors="raise").astype(float),
-                    name=context.target_col,
-                )
-                y_holdout = pd.Series(
-                    pd.to_numeric(context.y_holdout, errors="raise").astype(float),
-                    name=context.target_col,
-                )
-            else:
-                from sklearn.preprocessing import LabelEncoder
-
-                label_encoder = LabelEncoder()
-                y_train = pd.Series(
-                    label_encoder.fit_transform(context.y_train),
-                    index=context.y_train.index,
-                    name=context.target_col,
-                )
-                y_holdout = pd.Series(
-                    label_encoder.transform(context.y_holdout),
-                    index=context.y_holdout.index,
-                    name=context.target_col,
-                )
-
             # 4. SSE 回调函数 (适配 AutoMLOptimizer.optimize() 的返回值)
             import optuna
 
@@ -1443,74 +937,23 @@ async def train_stream(
                     except Exception as e:
                         logger.error(f"推送 SSE 数据失败：{e}")
 
-            feature_transformer = FeatureEngineeringTransformer(
-                strategy=context.execution_strategy,
-                target_col=context.target_col,
-                allow_target_encoding=False,
-            )
-            optimizer = AutoMLOptimizer(
-                context.X_train,
-                y_train,
-                optuna_config,
-                cv_splits=cv_folds,
-                n_jobs=1,
-                feature_transformer=feature_transformer,
+            artifact = fit_workflow_model(
+                context,
+                run_id=run_id,
+                optuna_config=optuna_config,
+                suggested_type=suggested_type,
+                agent_corrections=agent_corrections,
                 cancel_event=control.cancel_event,
+                on_trial=sse_callback,
             )
-
-            # 运行优化并获取最佳模型
-            try:
-                # sse_callback 实时推送每个 Trial（不再结束后回放）
-                study, fitted_pipeline = optimizer.optimize(
-                    n_trials=n_trials, show_progress=False, callbacks=[sse_callback]
-                )
-                best_value = float(study.best_value)
-                selected_algorithm = study.best_params.get("model_type") or optuna_config[
-                    "candidate_models"
-                ][0]
-            except Exception as e:
-                logger.error(f"Optuna 优化失败：{e}")
-                raise
-
             _require_current_run(task_id, run_id)
-            fitted_transformer = fitted_pipeline.named_steps["features"]
-            feature_executor = fitted_transformer.executor_
-            best_model = fitted_pipeline.named_steps["model"]
-
-            SAVED_DIR.mkdir(parents=True, exist_ok=True)
             artifact_path = get_saved_path(f"model_{validate_task_id(task_id)}.pkl")
-
-            best_metric = optuna_config["optimization_metric"]
-            if spec.resolved_type == ProblemType.REGRESSION:
-                metrics = compute_regression_metrics(fitted_pipeline, context.X_holdout, y_holdout)
-            else:
-                metrics = compute_classification_metrics(fitted_pipeline, context.X_holdout, y_holdout)
-            metrics_evaluation = {
-                "scope": "holdout",
-                "rows": int(len(context.X_holdout)),
-                "train_rows": int(len(context.X_train)),
-                "random_state": WORKFLOW_RANDOM_STATE,
-            }
-            artifact = {
-                "artifact_schema_version": 3,
-                "problem_type": spec.resolved_type.value,
-                "problem_spec": problem_spec,
-                "metric_directions": spec.metric_directions,
-                "run_id": run_id,
-                "cv_folds": cv_folds,
-                "feature_executor": feature_executor,
-                "model": best_model,
-                "label_encoder": label_encoder,
-                "config": optuna_config,
-                "best_metric": best_metric,
-                "best_value": best_value,
-                "metrics": metrics,
-                "metrics_evaluation": metrics_evaluation,
-                "selected_algorithm": selected_algorithm,
-                "suggested_type": suggested_type,
-                "agent_corrections": agent_corrections,
-                "feature_columns": list(feature_executor.state["feature_columns"]),
-            }
+            best_metric = artifact["best_metric"]
+            best_value = artifact["best_value"]
+            metrics = artifact["metrics"]
+            metrics_evaluation = artifact["metrics_evaluation"]
+            selected_algorithm = artifact["selected_algorithm"]
+            feature_executor = artifact["feature_executor"]
             completed_state = {
                 "status": "completed",
                 **state_metadata,
@@ -1751,7 +1194,7 @@ async def get_task_status(task_id: str):
                 {
                     key: value
                     for key, value in persisted_state.items()
-                    if key not in {"task_id", "files", "committed_artifact_state"}
+                    if key not in {"task_id", "files", "committed_artifact_state", "agent_pipeline_result"}
                 }
             )
 

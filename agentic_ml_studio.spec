@@ -131,6 +131,7 @@ _COLLECT_ALL_PACKAGES = (
     "dotenv",
     "fastapi",
     "starlette",
+    "mcp",
     "importlib_metadata",
 )
 for _pkg in _COLLECT_ALL_PACKAGES:

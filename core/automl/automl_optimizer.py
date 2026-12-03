@@ -69,6 +69,7 @@ class AutoMLOptimizer:
 
         self.y = y if not hasattr(y, 'values') else y.values
         self.config = agent_config
+        self._conditional_params = self._conditional_parameter_names()
         self.cv_splits = cv_splits
         self.n_jobs = n_jobs
         self.feature_transformer = feature_transformer
@@ -86,7 +87,33 @@ class AutoMLOptimizer:
 
         logger.info(f"AutoMLOptimizer 初始化完成：{len(self.X):,} 样本 × {len(self.feature_names)} 特征")
         logger.info(f"优化目标：{self.metric}, 候选模型：{agent_config.get('candidate_models', [])}")
-    
+
+    def _conditional_parameter_names(self) -> set[str]:
+        """Identify parameters whose Optuna distributions need separate names per estimator."""
+        from optuna.distributions import CategoricalDistribution
+
+        distributions: dict[str, str | CategoricalDistribution] = {}
+        conditional: set[str] = set()
+        search_spaces = self.config.get("search_spaces", {})
+        for model_name in self.config.get("candidate_models", ["lightgbm"]):
+            for param_name, rules in search_spaces.get(model_name, {}).items():
+                if not isinstance(rules, dict):
+                    continue
+                rule_type = rules.get("type", "int")
+                if rule_type == "categorical":
+                    try:
+                        distribution = CategoricalDistribution(rules.get("choices", []))
+                    except (TypeError, ValueError):
+                        continue  # The trial handles malformed rules as before.
+                elif rule_type in ("int", "float", "loguniform"):
+                    # Optuna permits changing numeric bounds, but requires the same type and log setting.
+                    distribution = rule_type
+                else:
+                    continue
+                if distributions.setdefault(param_name, distribution) != distribution:
+                    conditional.add(param_name)
+        return conditional
+
     def _build_model(self, trial, model_name: str):
         """
         根据 Agent 给定的搜索空间，动态组装模型参数
@@ -104,30 +131,33 @@ class AutoMLOptimizer:
         # 动态解析 Optuna 的 suggest 方法
         for param_name, rules in space.items():
             param_type = rules.get("type", "int")
+            trial_name = (
+                f"{model_name}:{param_name}" if param_name in self._conditional_params else param_name
+            )
             
             try:
                 if param_type == "int":
                     params[param_name] = trial.suggest_int(
-                        param_name, 
+                        trial_name,
                         rules.get("low", 1), 
                         rules.get("high", 100)
                     )
                 elif param_type == "float":
                     params[param_name] = trial.suggest_float(
-                        param_name,
+                        trial_name,
                         rules.get("low", 0.0),
                         rules.get("high", 1.0)
                     )
                 elif param_type == "loguniform":
                     params[param_name] = trial.suggest_float(
-                        param_name,
+                        trial_name,
                         rules.get("low", 0.01),
                         rules.get("high", 1.0),
                         log=True
                     )
                 elif param_type == "categorical":
                     params[param_name] = trial.suggest_categorical(
-                        param_name,
+                        trial_name,
                         rules.get("choices", [])
                     )
             except Exception as e:
@@ -266,7 +296,8 @@ class AutoMLOptimizer:
             callbacks: 额外的 Optuna 回调（如 SSE 实时进度推送），逐个 Trial 触发
 
         Returns:
-            Tuple: (study, best_model)
+            Tuple: (study, best_model)。Optuna study 用模型前缀区分冲突参数，
+            self.best_params 保留模型参数的原始名称。
         """
         import optuna
 
@@ -332,7 +363,6 @@ class AutoMLOptimizer:
         
         # 输出最佳结果
         logger.info(f"最佳 Trial 分数：{self.best_study.best_value:.4f}")
-        logger.info(f"最佳模型与参数：{self.best_study.best_params}")
         
         # 保存最佳参数
         self.best_params = dict(self.best_study.best_params)
@@ -354,6 +384,13 @@ class AutoMLOptimizer:
                     best_model_name = candidate_models[0]
 
         if best_model_name:
+            # Study params keep their Optuna keys. The optimizer exposes estimator parameter names.
+            prefix = f"{best_model_name}:"
+            self.best_params = {
+                name.removeprefix(prefix): value
+                for name, value in self.best_params.items()
+            }
+            logger.info(f"最佳模型与参数：{self.best_params}")
             logger.info(f"使用最佳参数重新训练 {best_model_name}...")
             try:
                 self.best_model = self._build_estimator(self.best_study.best_trial, best_model_name)

@@ -283,7 +283,7 @@ def test_new_transactions_persist_schema_v2(recovery_paths, monkeypatch):
     def stop_before_publish(paths, payload):
         raise SimulatedProcessStop("inspect durable journal")
 
-    monkeypatch.setattr(workflow, "publish_staged_artifact", stop_before_publish)
+    monkeypatch.setattr(workflow_artifacts, "publish_staged_artifact", stop_before_publish)
     with pytest.raises(SimulatedProcessStop):
         workflow._commit_completed_run(
             task_id,
@@ -386,7 +386,7 @@ def test_recovery_never_restores_invalid_or_checksum_mismatched_legacy_backup(
     def stop_before_publish(paths, payload):
         raise SimulatedProcessStop("backup complete, before artifact publication")
 
-    monkeypatch.setattr(workflow, "publish_staged_artifact", stop_before_publish)
+    monkeypatch.setattr(workflow_artifacts, "publish_staged_artifact", stop_before_publish)
     with pytest.raises(SimulatedProcessStop):
         workflow._commit_completed_run(
             task_id,

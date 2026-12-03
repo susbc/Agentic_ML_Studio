@@ -68,6 +68,9 @@ class ProviderConfigPayload(BaseModel):
     base_url: Optional[str] = None
     model: Optional[str] = None
     secret_key: Optional[str] = None
+    request_timeout: Optional[int] = Field(
+        default=None, ge=1, le=600, strict=True, description="Agent 单次模型请求超时（秒）"
+    )
 
     @validator("base_url")
     def validate_base_url(cls, value: Optional[str]) -> Optional[str]:
@@ -207,6 +210,11 @@ def update_provider(provider_id: str, payload: ProviderUpdateRequest) -> Dict[st
         raw["enabled"] = payload.enabled
     current_config = dict(raw.get("config", {}))
     incoming = payload.config.to_clean_dict(drop_blank_secrets=True) if payload.config is not None else {}
+    clear_request_timeout = (
+        payload.config is not None
+        and "request_timeout" in payload.config.model_fields_set
+        and payload.config.request_timeout is None
+    )
     base_url_changed = "base_url" in incoming and incoming["base_url"] != current_config.get("base_url")
     if base_url_changed or type_changed:
         # 安全约束：密钥是“只写”字段，调用方无法读取存量密钥。
@@ -218,8 +226,10 @@ def update_provider(provider_id: str, payload: ProviderUpdateRequest) -> Dict[st
                 status_code=422,
                 detail="修改 base_url 或类型时必须同时重新提交密钥字段：" + ", ".join(missing),
             )
-    if incoming:
+    if incoming or clear_request_timeout:
         current_config.update(incoming)
+        if clear_request_timeout:
+            current_config.pop("request_timeout", None)
         raw["config"] = current_config
 
     manager.configs[provider_id] = raw
