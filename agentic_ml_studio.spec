@@ -29,6 +29,7 @@ LLM_CONFIG_PATH / DATABASE_CONNECTIONS_PATH / DATABASE_CONFIG_SECRET_PATH 全部
 重定向 platformdirs.user_data_dir("agentic-ml-studio")（spec §5.2）。
 """
 import sys
+from importlib.metadata import distributions
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
@@ -234,9 +235,23 @@ datas += [
     (str(PROJECT_ROOT / "config" / "llm_providers.example.json"), "config"),
     # core.version 冻结态读 sys._MEIPASS/VERSION。
     (str(PROJECT_ROOT / "VERSION"), "."),
+    (str(PROJECT_ROOT / "LICENSE"), "."),
+    (str(PROJECT_ROOT / "NOTICE"), "."),
     # backend.main 的 /static 挂载目录（缺失会触发对只读 bundle 的 mkdir）。
     (str(PROJECT_ROOT / "backend" / "static"), "backend/static"),
 ]
+
+# Preserve distributed dependency license files, including PEP 639 license folders.
+for _dist in distributions():
+    for _entry in _dist.files or ():
+        _parts = _entry.parts
+        if len(_parts) < 2 or not _parts[0].endswith(".dist-info"):
+            continue
+        if _parts[1] != "licenses" and not _entry.name.lower().startswith(("license", "copying", "notice")):
+            continue
+        _license = _dist.locate_file(_entry)
+        if _license.is_file():
+            datas.append((str(_license), str(Path("third_party_licenses", *_parts[:-1]))))
 
 # model_code/config/config.py 的 CONFIG_DIR=PROJECT_ROOT/model_code/config 是
 # 随代码分发的只读静态资源目录（import 期 mkdir exist_ok：目录必须已在 bundle 内，

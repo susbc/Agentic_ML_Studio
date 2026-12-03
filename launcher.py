@@ -46,6 +46,7 @@ import runpy
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -490,6 +491,33 @@ def _browser_disabled() -> bool:
     return os.getenv("LAUNCHER_NO_BROWSER", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _open_browser(url: str) -> None:
+    if _browser_disabled():
+        return
+    if not is_frozen() or sys.platform != "linux":
+        webbrowser.open(url)
+        return
+
+    # Desktop packages depend on xdg-utils. The system browser must use its own libraries.
+    environment = os.environ.copy()
+    original_library_path = environment.pop("LD_LIBRARY_PATH_ORIG", None)
+    if original_library_path is None:
+        environment.pop("LD_LIBRARY_PATH", None)
+    else:
+        environment["LD_LIBRARY_PATH"] = original_library_path
+    try:
+        subprocess.Popen(
+            ["xdg-open", url],
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        logger.exception("无法打开浏览器，请访问 %s", url)
+
+
 def main() -> None:
     """打包入口：spawn 拦截 → env 重定向 → 单实例锁 → 起服务 → 开浏览器。"""
     if intercept_frozen_spawn():
@@ -510,8 +538,7 @@ def main() -> None:
         url = f"http://{HOST}:{existing_port or DEFAULT_PORT}"
         logger.info("检测到已运行实例，直接打开浏览器：%s", url)
         print(f"Agentic ML Studio 已在运行，打开浏览器：{url}")
-        if not _browser_disabled():
-            webbrowser.open(url)
+        _open_browser(url)
         return
 
     port = find_free_port()
@@ -521,8 +548,7 @@ def main() -> None:
     logger.info("服务启动中：http://%s:%d", HOST, port)
 
     if wait_for_health(port):
-        if not _browser_disabled():
-            webbrowser.open(f"http://{HOST}:{port}")
+        _open_browser(f"http://{HOST}:{port}")
     else:
         logger.warning("等待健康检查超时（%.0fs），未自动打开浏览器", _HEALTH_TIMEOUT_SECONDS)
 

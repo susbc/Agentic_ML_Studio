@@ -1,22 +1,18 @@
-"""GitHub Releases 后台更新检查器（桌面打包计划 §5.4）。
-
-低频后台检查有无新版本，结果写入模块级线程安全缓存供 GET /api/update 读取：
-- 网络错误 / 403 限流 / 超时 / 解析失败一律降级为 None（logging.debug，
-  绝不抛、绝不阻塞请求线程）；
-- start_update_checker() 幂等，daemon 线程不阻塞进程退出；
-  UPDATE_CHECK_ENABLED=false 时不起线程（env 在 start 时读取）；
-- 只提示 + 给下载链接，不自动下载/替换/重启。
-"""
+"""Check for compatible GitHub Release installers in the desktop app."""
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import platform
+import re
+import sys
 import threading
 import time
 import urllib.request
-from typing import Optional, TypedDict
+from typing import TypedDict
 
 from core.version import APP_VERSION
 
@@ -24,158 +20,219 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GITHUB_REPO = "susbc/Machine_Learning_Project"
 DEFAULT_INTERVAL_HOURS = 6.0
-# 间隔上限（小时）：防超大正配置使 hours*3600 溢出 time.sleep（OverflowError）。
 _MAX_INTERVAL_HOURS = 24 * 365
 _FETCH_TIMEOUT_SECONDS = 5.0
+_REPO_PATTERN = re.compile(r"[a-zA-Z0-9-]+/[a-zA-Z0-9._-]+")
+_VERSION_PATTERN = re.compile(r"v?([0-9]+(?:\.[0-9]+){0,2})")
 
 
 class UpdateInfo(TypedDict):
-    """/api/update 与前端更新横幅消费的新版本信息。"""
+    """Metadata and trusted download URL for a compatible installer."""
 
     latest_version: str
     url: str
     name: str
     published_at: str
+    asset_name: str
+    release_url: str
 
 
-# 模块级线程安全缓存：后台线程写、API 线程读（get_cached_update 非阻塞纯读）。
-_cache: Optional[UpdateInfo] = None
+# Only the background thread fetches release metadata. The API reads this cache.
+_cache: UpdateInfo | None = None
 _lock = threading.Lock()
 _started = False
 
 
-def parse_version(s: str) -> tuple[int, ...] | None:
-    """解析 "vX.Y.Z"/"X.Y[.Z]" 为整数元组；非法（空串/非数字/非 1-3 段）→ None。"""
-    if not isinstance(s, str):
+def parse_version(value: str) -> tuple[int, ...] | None:
+    """Parse a stable numeric tag or an installed version with an optional v."""
+    if not isinstance(value, str):
         return None
-    parts = s.strip().lstrip("v").split(".")
-    if not 1 <= len(parts) <= 3:
+    match = _VERSION_PATTERN.fullmatch(value.strip())
+    if match is None:
         return None
-    numbers = []
-    for part in parts:
-        if not part.isascii() or not part.isdigit():
-            return None
-        numbers.append(int(part))
-    return tuple(numbers)
+    try:
+        return tuple(int(part) for part in match[1].split("."))
+    except ValueError:
+        return None
 
 
 def is_newer(latest: str, current: str) -> bool:
-    """latest 是否严格新于 current；任一解析失败 → False（绝不误报）。"""
     latest_tuple = parse_version(latest)
     current_tuple = parse_version(current)
     if latest_tuple is None or current_tuple is None:
         return False
-    return latest_tuple > current_tuple
+    return (latest_tuple + (0, 0, 0))[:3] > (current_tuple + (0, 0, 0))[:3]
 
 
-def fetch_latest_release(repo: str, timeout: float = _FETCH_TIMEOUT_SECONDS) -> dict | None:
-    """GET 仓库最新 Release（tag_name/html_url/name/published_at 四键）；任何失败 → None。"""
-    url = f"https://api.github.com/repos/{repo}/releases/latest"
+def _valid_repo(repo: str) -> bool:
+    return bool(_REPO_PATTERN.fullmatch(repo)) and repo.split("/")[1] not in {".", ".."}
+
+
+def fetch_releases(repo: str, timeout: float = _FETCH_TIMEOUT_SECONDS) -> list[dict]:
+    """Fetch the latest page of public releases, with a bounded network timeout."""
+    if not _valid_repo(repo):
+        logger.debug("更新检查仓库配置无效，预期 owner/repo")
+        return []
     request = urllib.request.Request(
-        url,
+        f"https://api.github.com/repos/{repo}/releases?per_page=100",
         headers={
-            # GitHub API 强制要求 User-Agent，缺失会 403
             "User-Agent": "agentic-ml-studio-update-checker",
             "Accept": "application/vnd.github+json",
         },
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-        if not isinstance(payload, dict):
-            logger.debug("GitHub Releases 响应非 JSON 对象: %s", url)
-            return None
-        required = ("tag_name", "html_url", "name", "published_at")
-        if any(key not in payload for key in required):
-            logger.debug("GitHub Releases 响应缺少字段 %s: %s", required, url)
-            return None
-        tag_name = payload["tag_name"]
-        html_url = payload["html_url"]
-        if not isinstance(tag_name, str) or not tag_name.strip():
-            logger.debug("GitHub Releases tag_name 非法: %r", tag_name)
-            return None
-        if not isinstance(html_url, str) or not html_url.strip():
-            logger.debug("GitHub Releases html_url 非法: %r", html_url)
-            return None
-        return {
-            "tag_name": tag_name,
-            "html_url": html_url,
-            "name": payload["name"],
-            "published_at": payload["published_at"],
-        }
-    except Exception as exc:  # 超时/403 限流/DNS/坏 JSON——统一静默降级
-        logger.debug("获取 GitHub 最新 Release 失败（降级为 None）: %s", exc)
+            payload = json.loads(response.read())
+    except Exception as exc:
+        logger.debug("获取 GitHub Releases 失败: %s", exc)
+        return []
+    if not isinstance(payload, list):
+        logger.debug("GitHub Releases 响应不是列表")
+        return []
+    return [release for release in payload if isinstance(release, dict)]
+
+
+def _installer_target() -> tuple[str, str, str] | None:
+    os_target = {
+        "Darwin": ("macos", "dmg"),
+        "Windows": ("windows", "exe"),
+        "Linux": ("linux", "deb"),
+    }.get(platform.system())
+    arch = {
+        "x86_64": "x64",
+        "amd64": "x64",
+        "arm64": "arm64",
+        "aarch64": "arm64",
+    }.get(platform.machine().lower())
+    if os_target is None or arch is None:
         return None
+    os_name, extension = os_target
+    if os_name == "windows" and arch != "x64":
+        return None
+    return os_name, arch, extension
+
+
+def _release_update(
+    release: dict, repo: str, target: tuple[str, str, str]
+) -> UpdateInfo | None:
+    if release.get("draft") is not False or release.get("prerelease") is not False:
+        return None
+    published_at = release.get("published_at")
+    assets = release.get("assets")
+    if (
+        not isinstance(published_at, str)
+        or not published_at
+        or not isinstance(assets, list)
+    ):
+        return None
+
+    tag = release["tag_name"].strip()
+    version = tag.removeprefix("v")
+    os_name, arch, extension = target
+    asset_name = f"agentic-ml-studio-{version}-{os_name}-{arch}.{extension}"
+    repo_url = f"https://github.com/{repo}"
+    asset_path = f"/releases/download/{tag}/{asset_name}"
+    for asset in assets:
+        if not isinstance(asset, dict) or asset.get("name") != asset_name:
+            continue
+        size = asset.get("size")
+        if asset.get("state") != "uploaded" or type(size) is not int or size <= 0:
+            continue
+        expected = asset.get("browser_download_url")
+        if not isinstance(expected, str):
+            continue
+        # GitHub repository names are case-insensitive. Require the exact tag and asset path.
+        if (
+            expected[: len(repo_url)].lower() != repo_url.lower()
+            or expected[len(repo_url) :] != asset_path
+        ):
+            continue
+        name = release.get("name")
+        return UpdateInfo(
+            latest_version=version,
+            url=repo_url + asset_path,
+            name=name if isinstance(name, str) and name else tag,
+            published_at=published_at,
+            asset_name=asset_name,
+            release_url=f"{repo_url}/releases/tag/{tag}",
+        )
+    return None
 
 
 def check_for_update(current: str, repo: str) -> UpdateInfo | None:
-    """有新版 → UpdateInfo；无新版 / 检查失败 → None。"""
-    release = fetch_latest_release(repo)
-    if release is None:
+    """Choose the newest stable release that supplies an installer for this desktop."""
+    target = _installer_target()
+    if target is None or parse_version(current) is None:
         return None
-    latest_version = release["tag_name"].strip().lstrip("v")
-    if not is_newer(latest_version, current):
-        return None
-    return UpdateInfo(
-        latest_version=latest_version,
-        url=release["html_url"],
-        name=release["name"],
-        published_at=release["published_at"],
-    )
+    latest_version = current
+    update = None
+    for release in fetch_releases(repo):
+        if not is_newer(release.get("tag_name"), latest_version):
+            continue
+        candidate = _release_update(release, repo, target)
+        if candidate is not None:
+            latest_version = candidate["latest_version"]
+            update = candidate
+    return update
 
 
 def _env_enabled() -> bool:
-    """UPDATE_CHECK_ENABLED（默认 true）：仅显式真值启用。"""
-    return os.getenv("UPDATE_CHECK_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+    return os.getenv("UPDATE_CHECK_ENABLED", "true").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 def _env_interval_hours() -> float:
-    """UPDATE_CHECK_INTERVAL_HOURS（默认 6）：非法/<=0 回退默认，超大值钳制。"""
     raw = os.getenv("UPDATE_CHECK_INTERVAL_HOURS", "").strip()
     try:
         hours = float(raw) if raw else DEFAULT_INTERVAL_HOURS
     except ValueError:
         hours = DEFAULT_INTERVAL_HOURS
-    if hours <= 0:
+    if not math.isfinite(hours) or hours <= 0:
         return DEFAULT_INTERVAL_HOURS
     return min(hours, _MAX_INTERVAL_HOURS)
 
 
 def _env_repo() -> str:
-    """UPDATE_GITHUB_REPO（默认 susbc/Machine_Learning_Project）。"""
-    return os.getenv("UPDATE_GITHUB_REPO", DEFAULT_GITHUB_REPO).strip() or DEFAULT_GITHUB_REPO
+    return (
+        os.getenv("UPDATE_GITHUB_REPO", DEFAULT_GITHUB_REPO).strip()
+        or DEFAULT_GITHUB_REPO
+    )
 
 
 def _checker_loop(repo: str, interval_hours: float) -> None:
-    """后台循环：启动立即检查一次，之后每 interval_hours 复查一次写缓存。"""
     global _cache
     interval_seconds = interval_hours * 3600
     while True:
         try:
             update = check_for_update(APP_VERSION, repo)
-        except Exception as exc:  # 防御兜底：check_for_update 理论上不抛，循环绝不因异常退出
-            logger.debug("更新检查异常（降级为 None）: %s", exc)
+        except Exception as exc:
+            logger.debug("更新检查异常: %s", exc)
             update = None
         with _lock:
             _cache = update
         try:
             time.sleep(interval_seconds)
-        except Exception as exc:  # sleep 溢出/平台异常：安全退出循环（降级为不检查），不 busy-loop
-            logger.debug("更新检查休眠失败（退出循环，降级为不检查）: %s", exc)
+        except Exception as exc:
+            logger.debug("更新检查休眠失败: %s", exc)
             break
 
 
 def start_update_checker() -> None:
-    """幂等启动后台检查线程（lifespan 调用）；UPDATE_CHECK_ENABLED 关闭时不起线程。"""
+    """Start the update thread once, only for an installed desktop app."""
     global _started
-    if not _env_enabled():
-        logger.debug("更新检查已禁用（UPDATE_CHECK_ENABLED），不启动后台线程")
+    if not getattr(sys, "frozen", False) or not _env_enabled():
+        return
+    repo = _env_repo()
+    if _installer_target() is None or not _valid_repo(repo):
         return
     with _lock:
         if _started:
             return
         _started = True
-    repo = _env_repo()
     interval_hours = _env_interval_hours()
     try:
         threading.Thread(
@@ -185,15 +242,13 @@ def start_update_checker() -> None:
             daemon=True,
         ).start()
     except Exception as exc:
-        # 线程启动失败（如资源耗尽）：回滚标志位以便后续重试，绝不向调用方抛
         with _lock:
             _started = False
-        logger.debug("更新检查线程启动失败（降级为不检查）: %s", exc)
+        logger.debug("更新检查线程启动失败: %s", exc)
         return
     logger.debug("更新检查后台线程已启动: repo=%s interval=%sh", repo, interval_hours)
 
 
 def get_cached_update() -> UpdateInfo | None:
-    """非阻塞读缓存（不发起任何网络请求），供 GET /api/update 使用。"""
     with _lock:
-        return _cache
+        return _cache.copy() if _cache is not None else None

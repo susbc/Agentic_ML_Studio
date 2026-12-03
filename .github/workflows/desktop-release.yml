@@ -1,0 +1,180 @@
+name: Desktop installers
+
+on:
+  push:
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish after all native installers pass (release branch or matching version tag)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        name: Verify release version and ref
+        shell: bash
+        env:
+          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+        run: |
+          version=$(tr -d '\r\n' < VERSION)
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          tag="v$version"
+          publish=false
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "$tag" ]]
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push || "$PUBLISH_REQUESTED" == true ]]; then
+            if [[ "$GITHUB_REF" != "refs/tags/$tag" && "$GITHUB_REF" != refs/heads/release ]]; then
+              echo 'Publishing requires the release branch or matching VERSION tag.' >&2
+              exit 1
+            fi
+            publish=true
+          fi
+          printf 'version=%s\ntag=%s\npublish=%s\n' "$version" "$tag" "$publish" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm --prefix frontend ci
+      - run: npm --prefix frontend run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-vue-dist
+          path: frontend/dist/
+          if-no-files-found: error
+
+  package:
+    needs: frontend
+    name: Package ${{ matrix.platform }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows, arch: x64, runner: windows-2022, extension: exe }
+          - { platform: linux, arch: x64, runner: ubuntu-24.04, extension: deb, manylinux_arch: x86_64 }
+          - { platform: linux, arch: arm64, runner: ubuntu-24.04-arm, extension: deb, manylinux_arch: aarch64 }
+          - { platform: macos, arch: x64, runner: macos-15-intel, extension: dmg }
+          - { platform: macos, arch: arm64, runner: macos-15, extension: dmg }
+    env:
+      PACKAGE_ARCH: ${{ matrix.arch }}
+      MANYLINUX_ARCH: ${{ matrix.manylinux_arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-vue-dist
+          path: frontend/dist
+      - uses: actions/setup-python@v5
+        if: matrix.platform != 'linux'
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
+      - name: Install OpenMP for macOS build
+        if: matrix.platform == 'macos'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: brew list libomp >/dev/null 2>&1 || brew install libomp
+      - name: Freeze Windows or macOS app
+        if: matrix.platform != 'linux'
+        run: |
+          python packaging/install_desktop_dependencies.py
+          python -m PyInstaller agentic_ml_studio.spec --noconfirm
+      - name: Install, smoke-test and uninstall the Windows installer
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: ./packaging/windows/build_and_smoke.ps1 -Bundle dist/agentic-ml-studio -Output release-assets
+      - name: Build and launch the mounted macOS disk image
+        if: matrix.platform == 'macos'
+        run: bash packaging/macos/build_and_smoke_dmg.sh 'dist/Agentic ML Studio.app' "$PACKAGE_ARCH" release-assets
+      - name: Freeze and smoke-test at the Linux glibc baseline
+        if: matrix.platform == 'linux'
+        run: |
+          [[ "$(uname -m)" == "$MANYLINUX_ARCH" ]]
+          mkdir -p "$RUNNER_TEMP/frozen"
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/frozen:/out" \
+            "quay.io/pypa/manylinux_2_28_$MANYLINUX_ARCH" bash /src/packaging/linux/freeze.sh "$PACKAGE_ARCH"
+      - name: Build, install and smoke-test Linux DEB
+        if: matrix.platform == 'linux'
+        run: |
+          bash packaging/linux/build_deb.sh "$RUNNER_TEMP/frozen/agentic-ml-studio" "$PACKAGE_ARCH" release-assets
+          sudo apt-get install --no-install-recommends -y "$PWD"/release-assets/*.deb
+          test -f /usr/share/applications/agentic-ml-studio.desktop
+          python3 packaging/smoke.py /usr/bin/agentic-ml-studio
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-package-${{ matrix.platform }}-${{ matrix.arch }}
+          path: release-assets/agentic-ml-studio-${{ needs.frontend.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.extension }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release-assets:
+    needs: [frontend, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ needs.frontend.outputs.tag }}
+      publish: ${{ needs.frontend.outputs.publish }}
+    concurrency:
+      group: desktop-release-${{ needs.frontend.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-package-*
+          merge-multiple: true
+          path: release-assets
+      - name: Verify complete asset set and write checksums
+        run: python3 packaging/release_checksums.py release-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-release-assets
+          path: release-assets/
+          if-no-files-found: error
+          compression-level: 0
+      - name: Publish the tested desktop release
+        if: needs.frontend.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.frontend.outputs.tag }}
+        run: bash packaging/publish_release.sh "$RELEASE_TAG" "$GITHUB_SHA" release-assets
+
+  github-packages:
+    needs: release-assets
+    if: needs.release-assets.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oras-project/setup-oras@1d808f7d7f6995cc68b7bf507bfe5c5446e1dc9d # v2.0.1
+        with:
+          version: '1.3.0'
+      - name: Mirror the published installers to GitHub Packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-assets.outputs.tag }}
+        run: |
+          gh release download "$RELEASE_TAG" --dir release-assets \
+            --pattern 'agentic-ml-studio-*' --pattern SHA256SUMS.txt
+          bash packaging/publish_desktop_package.sh release-assets "$RELEASE_TAG"

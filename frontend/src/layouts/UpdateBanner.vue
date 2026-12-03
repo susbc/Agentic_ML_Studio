@@ -1,8 +1,22 @@
 <template>
-  <div v-if="update" class="update-banner" role="status">
+  <span class="update-announcement" role="status">{{ announcement }}</span>
+  <div v-if="update" class="update-banner">
     <Megaphone class="update-banner-icon" :size="18" :stroke-width="1.8" aria-hidden="true" />
-    <p class="update-banner-text">发现新版本 v{{ update.latest_version }}（当前 v{{ update.current_version }}）</p>
-    <a class="update-banner-link" :href="update.url ?? undefined" target="_blank" rel="noopener noreferrer">下载更新</a>
+    <p class="update-banner-text" aria-hidden="true">{{ announcement }}</p>
+    <a
+      class="update-banner-link"
+      :href="update.downloadUrl"
+      :title="update.assetName"
+      target="_blank"
+      rel="noopener noreferrer"
+    >下载安装包</a>
+    <a
+      v-if="update.releaseUrl"
+      class="update-banner-notes"
+      :href="update.releaseUrl"
+      target="_blank"
+      rel="noopener noreferrer"
+    >发布说明</a>
     <button type="button" class="update-banner-close" aria-label="关闭更新提示" @click="dismiss">
       <X :size="16" :stroke-width="1.8" aria-hidden="true" />
     </button>
@@ -11,23 +25,51 @@
 
 <script setup lang="ts">
 import { Megaphone, X } from 'lucide-vue-next'
-import { onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
-import { authorizedFetch } from '@/api/client'
+import { authorizedFetch, normalizeApiBaseUrl } from '@/api/client'
 
-/** GET /api/update 的响应形状（backend/api/update.py 钉死）。 */
 interface UpdateStatus {
   update_available: boolean
   current_version: string
   latest_version: string | null
   url: string | null
-  name: string | null
-  published_at: string | null
+  asset_name: string | null
+  release_url: string | null
+}
+
+interface InstallerUpdate {
+  currentVersion: string
+  latestVersion: string
+  assetName: string
+  downloadUrl: string
+  releaseUrl: string | null
 }
 
 const DISMISS_STORAGE_KEY = 'agentic_ml_studio_update_dismissed'
+const STARTUP_CHECK_DELAY_MS = 8_000
+const UPDATE_POLL_INTERVAL_MS = 60_000
+const baseUrl = normalizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL ?? '')
 
-const update = ref<UpdateStatus | null>(null)
+const update = ref<InstallerUpdate | null>(null)
+const announcement = computed(() => update.value
+  ? `发现新版本 v${update.value.latestVersion}（当前 v${update.value.currentVersion}）`
+  : '')
+const lifetime = new AbortController()
+let dismissedVersion = ''
+let nextDelay = STARTUP_CHECK_DELAY_MS
+let pollTimer: number | undefined
+
+function releaseLink(value: string | null | undefined, path: string): string | null {
+  try {
+    const url = new URL(value ?? '')
+    return url.origin === 'https://github.com' && !url.username && !url.password && url.pathname.includes(path)
+      ? url.href
+      : null
+  } catch {
+    return null
+  }
+}
 
 function readDismissedVersion(): string {
   try {
@@ -38,8 +80,9 @@ function readDismissedVersion(): string {
 }
 
 function dismiss(): void {
-  const latest = update.value?.latest_version
+  const latest = update.value?.latestVersion
   if (latest) {
+    dismissedVersion = latest
     try {
       localStorage.setItem(DISMISS_STORAGE_KEY, latest)
     } catch {
@@ -49,24 +92,46 @@ function dismiss(): void {
   update.value = null
 }
 
-onMounted(async () => {
+async function readUpdate(): Promise<void> {
   try {
-    const baseUrl = import.meta.env.VITE_API_BASE_URL ?? ''
-    const response = await authorizedFetch(`${baseUrl}/api/update`)
+    const response = await authorizedFetch(`${baseUrl}/api/update`, {
+      signal: lifetime.signal,
+      cache: 'no-store',
+    })
     if (!response.ok) {
       return
     }
-    const payload = (await response.json()) as UpdateStatus
-    if (!payload.update_available || !payload.latest_version || !payload.url) {
+    const payload = (await response.json()) as UpdateStatus | null
+    if (lifetime.signal.aborted) {
       return
     }
-    if (readDismissedVersion() === payload.latest_version) {
-      return
+    const downloadUrl = releaseLink(payload?.url, '/releases/download/')
+    update.value = null
+    if (payload?.update_available === true && payload.current_version && payload.latest_version &&
+        payload.asset_name && downloadUrl && payload.latest_version !== dismissedVersion &&
+        payload.latest_version !== readDismissedVersion()) {
+      update.value = {
+        currentVersion: payload.current_version,
+        latestVersion: payload.latest_version,
+        assetName: payload.asset_name,
+        downloadUrl,
+        releaseUrl: releaseLink(payload.release_url, '/releases/tag/'),
+      }
     }
-    update.value = payload
   } catch {
-    // 更新检查失败（离线/超时/非 JSON）→ 横幅静默缺席，不影响应用使用
+    // 临时离线时保留上一次从本机 API 确认的结果。
+  } finally {
+    if (!lifetime.signal.aborted) {
+      pollTimer = window.setTimeout(() => void readUpdate(), nextDelay)
+      nextDelay = UPDATE_POLL_INTERVAL_MS
+    }
   }
+}
+
+onMounted(() => void readUpdate())
+onBeforeUnmount(() => {
+  lifetime.abort()
+  window.clearTimeout(pollTimer)
 })
 </script>
 
@@ -76,6 +141,7 @@ onMounted(async () => {
   grid-column: 1 / -1;
   z-index: 20;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   padding: 10px 22px;
@@ -84,6 +150,15 @@ onMounted(async () => {
   box-shadow: 0 9px 18px rgba(46, 111, 228, 0.07);
   color: #132450;
   font-size: 14px;
+}
+
+.update-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .update-banner-icon {
@@ -101,7 +176,7 @@ onMounted(async () => {
   flex: 0 0 auto;
   padding: 5px 14px;
   border-radius: 999px;
-  background: #287dff;
+  background: #195fc9;
   color: #fff;
   font-weight: 600;
   line-height: 1.4;
@@ -109,7 +184,19 @@ onMounted(async () => {
 }
 
 .update-banner-link:hover {
-  background: #689fff;
+  background: #174f9f;
+}
+
+.update-banner-notes {
+  color: #174f9f;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.update-banner a:focus-visible,
+.update-banner button:focus-visible {
+  outline: 2px solid #174f9f;
+  outline-offset: 3px;
 }
 
 .update-banner-close {

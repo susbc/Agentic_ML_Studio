@@ -17,7 +17,19 @@
 - Agent 使用结构化输出。特征策略通过字段校验，缺少有效参数范围时使用规则搜索空间。
 - 浏览器刷新后可继续查看训练进度。MCP 客户端可凭同一个运行 ID 查询状态和评估结果。
 
-## 快速开始
+## 桌面安装
+
+在 [GitHub Releases](https://github.com/susbc/Machine_Learning_Project/releases/latest) 的 Assets 中下载对应的安装包。
+
+| 系统 | 安装包 | 安装方式 |
+| --- | --- | --- |
+| Windows x64 | `windows-x64.exe` | 双击运行安装向导 |
+| Linux x64 / ARM64 | `linux-x64.deb` / `linux-arm64.deb` | 用系统的软件包安装器打开。面向采用 DEB 且 glibc ≥ 2.28 的桌面系统，包括符合条件的麒麟和统信 UOS 版本 |
+| macOS Intel / Apple 芯片 | `macos-x64.dmg` / `macos-arm64.dmg` | 打开磁盘映像，将应用拖入「应用程序」 |
+
+打开应用后会启动本地服务并打开默认浏览器。桌面版启动时检查更新，运行期间默认每 6 小时复查。GitHub 正式发布适配当前系统和架构的安装包后，工作台会提醒并提供下载链接。退出应用后覆盖安装即可保留用户数据。
+
+## 从源码运行
 
 需要 Python 3.12 和 Node.js 22.12+。在仓库根目录安装依赖、构建前端并启动服务。
 

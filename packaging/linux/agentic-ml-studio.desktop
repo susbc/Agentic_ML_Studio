@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Agentic ML Studio
+Comment=Train, evaluate, and manage machine learning models
+Exec=/usr/bin/agentic-ml-studio
+Icon=agentic-ml-studio
+Terminal=false
+Categories=Development;Science;
