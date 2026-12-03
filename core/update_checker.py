@@ -8,11 +8,14 @@ import math
 import os
 import platform
 import re
+import ssl
 import sys
 import threading
 import time
 import urllib.request
 from typing import TypedDict
+
+from requests import certs
 
 from core.version import APP_VERSION
 
@@ -81,7 +84,12 @@ def fetch_releases(repo: str, timeout: float = _FETCH_TIMEOUT_SECONDS) -> list[d
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        # A frozen app can carry OpenSSL without the interpreter's original CA directory.
+        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=certs.where())
+        with urllib.request.urlopen(
+            request, timeout=timeout, context=context
+        ) as response:
             payload = json.loads(response.read())
     except Exception as exc:
         logger.debug("获取 GitHub Releases 失败: %s", exc)
