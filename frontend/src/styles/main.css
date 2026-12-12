@@ -148,11 +148,20 @@ a {
   filter: drop-shadow(0 0 32px rgba(41, 182, 246, 0.45));
 }
 
+.sidebar-links {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+}
+
 .nav-list {
   display: grid;
   gap: 4px;
-  position: relative;
-  z-index: 1;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
 .nav-item {
@@ -169,6 +178,10 @@ a {
 
 .nav-item:hover {
   background: rgba(227, 238, 255, 0.55);
+}
+
+.nav-item:focus-visible {
+  outline-offset: -2px;
 }
 
 .nav-item.router-link-active {

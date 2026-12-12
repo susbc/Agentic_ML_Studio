@@ -18,17 +18,20 @@
         </div>
       </div>
 
-      <nav class="nav-list" aria-label="主导航">
-        <RouterLink
-          v-for="item in navItems"
-          :key="String(item.name)"
-          :to="item.path"
-          class="nav-item"
-        >
-          <component :is="navIcon(item.name)" class="nav-icon" :size="20" :stroke-width="1.8" />
-          <span>{{ item.label }}</span>
-        </RouterLink>
-      </nav>
+      <div class="sidebar-links">
+        <nav class="nav-list" aria-label="主导航">
+          <RouterLink
+            v-for="item in navItems"
+            :key="String(item.name)"
+            :to="item.path"
+            class="nav-item"
+          >
+            <component :is="navIcon(item.name)" class="nav-icon" :size="20" :stroke-width="1.8" />
+            <span>{{ item.label }}</span>
+          </RouterLink>
+        </nav>
+        <CommunityActions />
+      </div>
 
       <img
         class="sidebar-deco"
@@ -74,6 +77,7 @@ import {
   Share2,
 } from 'lucide-vue-next'
 
+import CommunityActions from '@/layouts/CommunityActions.vue'
 import UpdateBanner from '@/layouts/UpdateBanner.vue'
 import { useModuleNav } from '@/shared/composables/useModuleNav'
 
