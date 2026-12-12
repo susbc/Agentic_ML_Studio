@@ -17,7 +17,17 @@
 
 ## ⚡ 快速开始
 
-**桌面版。** 从 [GitHub Releases](https://github.com/susbc/Agentic_ML_Studio/releases/latest) 下载 Windows x64（`.exe`）、macOS Intel / Apple 芯片（`.dmg`）或 Linux x64 / ARM64（`.deb`，glibc ≥ 2.28）安装包。安装后打开应用，工作台会在默认浏览器中启动。
+**桌面版 v3.0.2**
+
+| 系统 | 安装包 | 安装方式 |
+| --- | --- | --- |
+| Windows | [x64 `.exe`](https://github.com/susbc/Agentic_ML_Studio/releases/download/v3.0.2/agentic-ml-studio-3.0.2-windows-x64.exe) | 运行安装向导 |
+| macOS | [Intel `.dmg`](https://github.com/susbc/Agentic_ML_Studio/releases/download/v3.0.2/agentic-ml-studio-3.0.2-macos-x64.dmg) · [Apple 芯片 `.dmg`](https://github.com/susbc/Agentic_ML_Studio/releases/download/v3.0.2/agentic-ml-studio-3.0.2-macos-arm64.dmg) | 打开磁盘映像，将应用拖入「应用程序」 |
+| Linux | [x64 `.deb`](https://github.com/susbc/Agentic_ML_Studio/releases/download/v3.0.2/agentic-ml-studio-3.0.2-linux-x64.deb) · [ARM64 `.deb`](https://github.com/susbc/Agentic_ML_Studio/releases/download/v3.0.2/agentic-ml-studio-3.0.2-linux-arm64.deb) | 用系统软件包安装器打开，需支持 DEB 且 glibc ≥ 2.28 |
+
+Windows 安装包未签名，macOS 安装包未经 Apple 公证。安装后打开应用，工作台会在默认浏览器中启动。
+
+下载后可核对安装包的 SHA-256。[下载校验清单 `SHA256SUMS.txt`](https://github.com/susbc/Agentic_ML_Studio/releases/download/v3.0.2/SHA256SUMS.txt)
 
 **源码运行。** 需要 Python 3.12 和 Node.js 22.12+。
 
