@@ -122,8 +122,11 @@ jobs:
         with:
           python-version: '3.12'
           architecture: ${{ matrix.arch }}
-      - name: Install OpenMP for macOS build
-        if: matrix.platform == 'macos'
+      - name: Install OpenMP for Intel macOS
+        if: matrix.platform == 'macos' && matrix.arch == 'x64'
+        run: bash packaging/macos/install_intel_libomp.sh
+      - name: Install OpenMP for Apple silicon
+        if: matrix.platform == 'macos' && matrix.arch == 'arm64'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
