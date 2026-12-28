@@ -1,93 +1,212 @@
-# =============================================================================
-# GitHub Actions - Docker 构建和推送工作流
-# 构建 Docker 镜像并推送到 Docker Hub / GitHub Container Registry
-# =============================================================================
-
 name: Docker
 
 on:
   push:
-    branches: [ main, develop ]
-    tags: [ 'v*.*.*' ]
+    branches: [main, develop]
+    tags: ['v*.*.*']
   pull_request:
-    branches: [ main ]
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing vX.Y.Z tag to republish from the default branch'
+        type: string
+        required: false
 
-env:
-  # Docker 镜像名称
-  IMAGE_NAME: ${{ github.repository }}
-  DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-  GHCR_REGISTRY: ghcr.io
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build and Push Docker Image
-    runs-on: ubuntu-latest
-    
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      image: ${{ steps.plan.outputs.image }}
+      revision: ${{ steps.plan.outputs.revision }}
+      version: ${{ steps.plan.outputs.version }}
+      tags: ${{ steps.plan.outputs.tags }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-      
-      - name: Login to Docker Hub
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -p test_docker_release.py
+      - id: plan
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 scripts/docker_release.py
+
+  build:
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      REVISION: ${{ needs.prepare.outputs.revision }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # Use the workflow's Dockerfile with the exact source commit selected by prepare.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.REVISION }}
+          path: source
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ./source
+          file: ${{ github.workspace }}/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ env.REVISION }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+          outputs: ${{ github.event_name == 'pull_request' && 'type=docker' || format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,scope=docker-${{ matrix.arch }},mode=max
+      - name: Smoke-test the native image before tagging
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          LOCAL_ID: ${{ steps.build.outputs.imageid }}
+        run: |
+          image="$LOCAL_ID"
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+            image="$IMAGE@$DIGEST"
+            docker pull "$image"
+          fi
+          docker run --rm "$image" python -c 'import lightgbm, xgboost, catboost'
+          id=$(docker run -d -p 127.0.0.1::8501 "$image")
+          trap 'docker rm -f "$id" >/dev/null' EXIT
+          test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$id")" = "$REVISION"
+          test "$(docker exec "$id" cat VERSION)" = "$VERSION"
+          url="http://$(docker port "$id" 8501/tcp)/_stcore/health"
+          curl --retry 20 --retry-all-errors --retry-delay 2 --max-time 5 -fsS "$url" || { docker logs "$id"; exit 1; }
+          echo "$DIGEST" > "$RUNNER_TEMP/${{ matrix.arch }}.digest"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: docker-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.digest
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [prepare, build]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      TAGS: ${{ needs.prepare.outputs.tags }}
+      DOCKERHUB_ENABLED: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: docker-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish and verify the multi-platform GHCR index
+        id: index
+        run: |
+          refs=()
+          for arch in amd64 arm64; do
+            digest=$(cat "$arch.digest")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            refs+=("$IMAGE@$digest")
+          done
+          tags=()
+          for tag in $TAGS; do tags+=(-t "$IMAGE:$tag"); done
+          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
+          for tag in $TAGS; do
+            found=$(docker buildx imagetools inspect "$IMAGE:$tag" | awk '$1 == "Digest:" {print $2}')
+            [[ "$found" =~ ^sha256:[a-f0-9]{64}$ && "$found" == "${index:-$found}" ]]
+            index="$found"
+          done
+          docker buildx imagetools inspect "$IMAGE@$index" --raw | jq -e '
+            [.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
+          echo "digest=$index" >> "$GITHUB_OUTPUT"
+          echo "$IMAGE@$index ($TAGS)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Skip optional Docker Hub mirror
+        if: env.DOCKERHUB_ENABLED != 'true'
+        run: echo "Docker Hub credentials are incomplete. Published to GHCR only."
+      - name: Login to Docker Hub
+        if: env.DOCKERHUB_ENABLED == 'true'
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      
-      - name: Login to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+      - name: Mirror the verified index to Docker Hub
+        if: env.DOCKERHUB_ENABLED == 'true'
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y skopeo
+          fi
+          for tag in $TAGS; do
+            skopeo copy --all --authfile "$HOME/.docker/config.json" \
+              "docker://$IMAGE@$DIGEST" "docker://docker.io/${IMAGE#ghcr.io/}:$tag"
+          done
+
+  scan:
+    needs: [prepare, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v6
         with:
-          registry: ${{ env.GHCR_REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
+          ref: ${{ needs.prepare.outputs.revision }}
+          persist-credentials: false
+      - name: Scan the verified GHCR digest
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         with:
-          images: |
-            ${{ env.IMAGE_NAME }}
-            ${{ env.GHCR_REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            # 设置标签策略
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
-      
-      - name: Build and push
-        uses: docker/build-push-action@v5
+          image-ref: ${{ needs.prepare.outputs.image }}@${{ needs.publish.outputs.digest }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+      - uses: github/codeql-action/upload-sarif@v4
         with:
-          context: .
-          file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          platforms: linux/amd64,linux/arm64
-      
-      - name: Run Trivy vulnerability scanner
-        if: github.event_name != 'pull_request'
-        uses: aquasecurity/trivy-action@master
-        with:
-          image-ref: ${{ env.GHCR_REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
-          format: 'sarif'
-          output: 'trivy-results.sarif'
-          severity: 'CRITICAL,HIGH'
-      
-      - name: Upload Trivy scan results
-        if: github.event_name != 'pull_request'
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: 'trivy-results.sarif'
-      
-      - name: Image digest
-        run: echo ${{ steps.build.outputs.digest }}
+          sarif_file: trivy-results.sarif
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+          sha: ${{ needs.prepare.outputs.revision }}

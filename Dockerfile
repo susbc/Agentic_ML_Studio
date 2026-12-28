@@ -6,7 +6,7 @@
 # -----------------------------------------------------------------------------
 # 阶段 1: 构建阶段 - 安装依赖
 # -----------------------------------------------------------------------------
-FROM python:3.12-slim as builder
+FROM python:3.12-slim AS builder
 
 # 设置工作目录
 WORKDIR /app
@@ -29,13 +29,16 @@ COPY requirements.txt .
 # 创建虚拟环境并安装依赖
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
+# Use CPU wheels on both architectures to avoid bundling CUDA libraries.
 RUN pip install --upgrade pip && \
-    pip install -r requirements.txt
+    pip install --no-deps --index-url https://download.pytorch.org/whl/cpu 'torch==2.14.1+cpu' && \
+    sed 's/^xgboost==/xgboost-cpu==/' requirements.txt > /tmp/runtime.txt && \
+    pip install --no-compile -r /tmp/runtime.txt 'torch==2.14.1+cpu' && pip check
 
 # -----------------------------------------------------------------------------
 # 阶段 2: 运行阶段 - 最小化镜像
 # -----------------------------------------------------------------------------
-FROM python:3.12-slim as runtime
+FROM python:3.12-slim AS runtime
 
 # 设置工作目录
 WORKDIR /app
@@ -47,6 +50,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     STREAMLIT_SERVER_ADDRESS=0.0.0.0 \
     STREAMLIT_SERVER_PORT=8501 \
     STREAMLIT_SERVER_HEADLESS=true
+
+# LightGBM needs the OpenMP runtime in the final image.
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && \
+    rm -rf /var/lib/apt/lists/*
 
 # 从构建阶段复制虚拟环境
 COPY --from=builder /opt/venv /opt/venv
