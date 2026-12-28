@@ -12,6 +12,37 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
 
 
+def newest_in_series(version, tags=None):
+    series = version.rsplit(".", 1)[0]
+    if tags is None:
+        tags = git("tag", "--list", f"v{series}.*").splitlines()
+    patches = [
+        int(tag.rsplit(".", 1)[1]) for tag in tags if tag.startswith(f"v{series}.") and RELEASE.fullmatch(tag)
+    ]
+    return bool(patches) and max(patches) == int(version.rsplit(".", 1)[1])
+
+
+def current_tags(revision, version, release, tags):
+    """Recheck the remote under the publication lock, even when rerunning an old event."""
+    series = version.rsplit(".", 1)[0]
+    ref = f"refs/tags/{release}" if release else os.environ["GITHUB_REF"]
+    pattern = f"refs/tags/v{series}.*" if release else ref
+    lines = git("ls-remote", "--exit-code", "origin", pattern).splitlines()
+    refs = {name: sha for sha, name in (line.split() for line in lines)}
+    # Annotated tags expose the commit separately from the tag object.
+    if refs.get(ref + "^{}", refs.get(ref)) != revision:
+        raise ValueError(f"Source ref {ref} changed during the build")
+    if not release:
+        return sorted(tags, key=lambda t: t.startswith("sha-"))
+    if release != f"v{version}":
+        raise ValueError("Release tag does not match VERSION")
+    # Always write a canonical version first, so interrupted runs can reuse it.
+    result = [version, release, f"sha-{revision[:7]}"]
+    if series in tags and newest_in_series(version, (r.removeprefix("refs/tags/") for r in refs)):
+        result.append(series)
+    return result
+
+
 def plan(event, ref, repository, default_branch, release_tag=""):
     backfill = bool(release_tag)
     if backfill:
@@ -34,16 +65,16 @@ def plan(event, ref, repository, default_branch, release_tag=""):
         if release != f"v{version}":
             raise ValueError("Release tag does not match VERSION")
         tags.extend([version, release])
-        series = version.rsplit(".", 1)[0]
-        # Replaying an older patch must not move a newer series tag backwards.
-        versions = git("tag", "--list", f"v{series}.*", "--sort=-version:refname").splitlines()
-        if next((tag for tag in versions if RELEASE.fullmatch(tag)), None) == release:
-            tags.append(series)
+        if newest_in_series(version):
+            tags.append(version.rsplit(".", 1)[0])
     elif event == "pull_request":
         tags.append(f"pr-{ref.split('/')[2]}")
     else:
+        # A manually selected branch must not impersonate a version or a SHA tag.
+        if ref not in {f"refs/heads/{default_branch}", "refs/heads/develop"}:
+            raise ValueError("Only the default branch and develop publish branch images")
         branch = ref.removeprefix("refs/heads/")
-        tags.append(re.sub(r"[^\w.-]+", "-", branch, flags=re.ASCII).lstrip(".-")[:128])
+        tags.append(branch)
         if branch == default_branch:
             tags.append("latest")
 
@@ -51,14 +82,19 @@ def plan(event, ref, repository, default_branch, release_tag=""):
         "image": f"ghcr.io/{repository.lower()}",
         "revision": revision,
         "version": version,
+        "release": release or "",
         "tags": " ".join(tags),
     }
 
 
 if __name__ == "__main__":
-    result = plan(os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"],
-                  os.environ["GITHUB_REPOSITORY"], os.environ["DEFAULT_BRANCH"],
-                  os.environ.get("RELEASE_TAG", ""))
+    result = plan(
+        os.environ["GITHUB_EVENT_NAME"],
+        os.environ["GITHUB_REF"],
+        os.environ["GITHUB_REPOSITORY"],
+        os.environ["DEFAULT_BRANCH"],
+        os.environ.get("RELEASE_TAG", ""),
+    )
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         for name, value in result.items():
             print(f"{name}={value}", file=output)

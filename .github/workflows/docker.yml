@@ -17,31 +17,51 @@ permissions:
   contents: read
 
 concurrency:
-  group: docker-${{ inputs.release_tag || github.ref }}
+  group: docker-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
   cancel-in-progress: false
 
 jobs:
   prepare:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
     outputs:
       image: ${{ steps.plan.outputs.image }}
       revision: ${{ steps.plan.outputs.revision }}
       version: ${{ steps.plan.outputs.version }}
       tags: ${{ steps.plan.outputs.tags }}
+      release: ${{ steps.plan.outputs.release }}
+      existing: ${{ steps.lookup.outputs.existing }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: python3 -m unittest discover -s tests -p test_docker_release.py
+      - run: python3 -m unittest discover -s tests -p 'test_docker_*.py'
       - id: plan
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: python3 scripts/docker_release.py
+      - uses: docker/login-action@v4
+        if: steps.plan.outputs.release != '' && github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: lookup
+        if: steps.plan.outputs.release != '' && github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ steps.plan.outputs.image }}
+          REVISION: ${{ steps.plan.outputs.revision }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE: ${{ steps.plan.outputs.release }}
+        run: python3 -m scripts.docker_registry lookup
 
   build:
     needs: prepare
+    if: needs.prepare.outputs.existing == ''
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -116,75 +136,79 @@ jobs:
 
   publish:
     needs: [prepare, build]
-    if: github.event_name != 'pull_request'
+    if: >-
+      ${{ !cancelled() && github.event_name != 'pull_request' && needs.prepare.result == 'success' &&
+      (needs.build.result == 'success' ||
+       (needs.build.result == 'skipped' && needs.prepare.outputs.existing != '')) }}
+    # Only serialize registry writes. Different patch releases can share a minor tag.
+    concurrency:
+      group: docker-ghcr-tags
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
       packages: write
-    env:
-      IMAGE: ${{ needs.prepare.outputs.image }}
-      TAGS: ${{ needs.prepare.outputs.tags }}
-      DOCKERHUB_ENABLED: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
     outputs:
       digest: ${{ steps.index.outputs.digest }}
+      tags: ${{ steps.index.outputs.tags }}
     steps:
+      # The authenticated origin is needed for git ls-remote on private repositories.
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
+        if: needs.prepare.outputs.existing == ''
         with:
           pattern: docker-*
           merge-multiple: true
+          path: ${{ runner.temp }}
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish and verify the multi-platform GHCR index
+      - name: Publish or reuse the verified GHCR index
         id: index
-        run: |
-          refs=()
-          for arch in amd64 arm64; do
-            digest=$(cat "$arch.digest")
-            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-            refs+=("$IMAGE@$digest")
-          done
-          tags=()
-          for tag in $TAGS; do tags+=(-t "$IMAGE:$tag"); done
-          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
-          for tag in $TAGS; do
-            found=$(docker buildx imagetools inspect "$IMAGE:$tag" | awk '$1 == "Digest:" {print $2}')
-            [[ "$found" =~ ^sha256:[a-f0-9]{64}$ && "$found" == "${index:-$found}" ]]
-            index="$found"
-          done
-          docker buildx imagetools inspect "$IMAGE@$index" --raw | jq -e '
-            [.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
-          echo "digest=$index" >> "$GITHUB_OUTPUT"
-          echo "$IMAGE@$index ($TAGS)" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Skip optional Docker Hub mirror
-        if: env.DOCKERHUB_ENABLED != 'true'
-        run: echo "Docker Hub credentials are incomplete. Published to GHCR only."
-      - name: Login to Docker Hub
-        if: env.DOCKERHUB_ENABLED == 'true'
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Mirror the verified index to Docker Hub
-        if: env.DOCKERHUB_ENABLED == 'true'
         env:
-          DIGEST: ${{ steps.index.outputs.digest }}
-        run: |
-          if ! command -v skopeo >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y skopeo
-          fi
-          for tag in $TAGS; do
-            skopeo copy --all --authfile "$HOME/.docker/config.json" \
-              "docker://$IMAGE@$DIGEST" "docker://docker.io/${IMAGE#ghcr.io/}:$tag"
-          done
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE: ${{ needs.prepare.outputs.release }}
+          EXISTING: ${{ needs.prepare.outputs.existing }}
+          TAGS: ${{ needs.prepare.outputs.tags }}
+        run: python3 -m scripts.docker_registry publish
+
+  mirror:
+    needs: [prepare, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    continue-on-error: true
+    concurrency:
+      group: docker-hub-tags
+      queue: max
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Mirror verified tags to Docker Hub when configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE: ${{ needs.prepare.outputs.release }}
+          TAGS: ${{ needs.publish.outputs.tags }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: bash scripts/docker_mirror.sh
 
   scan:
     needs: [prepare, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read

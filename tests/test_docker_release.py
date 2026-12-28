@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from scripts.docker_release import plan
+from scripts.docker_release import current_tags, plan
 
 
 class DockerReleaseTest(TestCase):
@@ -55,6 +55,19 @@ class DockerReleaseTest(TestCase):
         self.git("tag", "v3.0.4")
         with self.assertRaisesRegex(ValueError, "VERSION"):
             self.resolve("v3.0.4")
+
+    def test_annotated_remote_tag_and_series_are_checked_again_before_push(self):
+        self.git("remote", "add", "origin", str(self.root))
+        original = self.resolve("v3.0.3")["tags"].split()
+        self.assertCountEqual(current_tags(self.source, "3.0.3", "v3.0.3", original), original)
+        self.commit("3.0.4")
+        self.git("tag", "v3.0.4")
+        self.assertNotIn("3.0", current_tags(self.source, "3.0.3", "v3.0.3", original))
+
+    def test_manual_branch_names_cannot_overwrite_release_or_rolling_aliases(self):
+        for name in ("latest", "3.0", "3.0.3", "v3.0.3", "sha-abcdefg", "main/feature"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.resolve(ref=f"refs/heads/{name}")
 
     def test_only_release_tags_from_default_branch(self):
         for tag in ("main", "v3.0.3^", "v3.0.3\ntags=latest", "v3.0.x"):
