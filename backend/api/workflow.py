@@ -22,7 +22,6 @@ import uuid
 import joblib
 import asyncio
 import logging
-import re
 import threading
 import pandas as pd
 import numpy as np
@@ -41,9 +40,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 from core.llm.agent_orchestrator import create_orchestrator
 from core.automl.automl_agent import AutoMLAgent, extract_data_features
 from core.automl.problem_spec import (
-    ProblemSpec,
     ProblemSpecError,
-    ProblemType,
     resolve_problem_spec,
     validate_cv,
     validate_train_test_split,
@@ -51,13 +48,15 @@ from core.automl.problem_spec import (
 from core.automl.automl_optimizer import OptimizationCancelled
 from core.llm.agent_schemas import FeatureStrategy
 
-from backend.services.datasets import predict_with_artifact
+from backend.api.models import predict_checked
+from backend.services import workflow_monitoring
+from backend.services.mlops_monitoring import append_predictions
 from backend.services.workflow_training import (
     _agent_visible_eda,
     _build_workflow_eda_summary,
     _build_workflow_partition,
     _coordinate_automl_config,
-    _partition_provenance_id,
+    _partition_provenance_id as _partition_provenance_id,
     _validate_workflow_partition,
     _with_residual_categorical_encoding,
     _workflow_dataset_fingerprint as _workflow_dataset_fingerprint,
@@ -88,7 +87,7 @@ router = APIRouter(prefix="/api/workflow", tags=["Agentic AutoML Workflow"])
 # 线程池：专门用来跑阻塞的 ML 训练任务
 executor_pool = ThreadPoolExecutor(max_workers=4)
 
-TASK_ID_PATTERN = re.compile(r"^task_(?:[a-f0-9]{8}|[a-f0-9]{32})$")
+TASK_ID_PATTERN = workflow_monitoring.TASK_ID_PATTERN
 # 基于项目根目录（而非 CWD），从任意目录启动服务都能定位同一份数据
 OUTPUT_DIR = PROJECT_ROOT / "output"
 SAVED_DIR = PROJECT_ROOT / "saved"
@@ -223,30 +222,6 @@ def _finalize_unsuccessful_run(
             state["committed_artifact_state"] = control.previous_completed_state
         _write_workflow_state(task_id, state)
         active_workflow_runs.pop(task_id, None)
-
-
-def _persist_completed_run_baseline(
-    task_id: str, run_id: str, baseline_data: Dict[str, Any], monitor: Any
-) -> bool:
-    """Publish a non-critical baseline only while this completed run remains latest."""
-    baseline_path = get_saved_path(f"baseline_{validate_task_id(task_id)}.json")
-    temporary = baseline_path.with_name(f".{baseline_path.name}.{run_id}.tmp")
-    try:
-        monitor.save_baseline(baseline_data, temporary)
-        with workflow_run_lock:
-            active = active_workflow_runs.get(task_id)
-            state = _read_workflow_state(task_id)
-            if (
-                (active is not None and active.run_id != run_id)
-                or not state
-                or state.get("run_id") != run_id
-                or state.get("status") != "completed"
-            ):
-                return False
-            os.replace(temporary, baseline_path)
-            return True
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _release_workflow_run(task_id: str, run_id: str) -> None:
@@ -858,6 +833,7 @@ async def train_stream(
     completion_payload: Dict[str, Any] = {}
     problem_spec = context.spec.to_dict()
     state_metadata: Dict[str, Any] = {
+        "model_id": workflow_monitoring.model_id(task_id),
         "requested_type": problem_type,
         "problem_spec": problem_spec,
         "cv_folds": cv_folds,
@@ -953,10 +929,17 @@ async def train_stream(
             metrics = artifact["metrics"]
             metrics_evaluation = artifact["metrics_evaluation"]
             selected_algorithm = artifact["selected_algorithm"]
-            feature_executor = artifact["feature_executor"]
+            columns = workflow_monitoring.input_columns(context.X_train, context.execution_strategy)
+            artifact["input_columns"] = columns
             completed_state = {
                 "status": "completed",
                 **state_metadata,
+                "target_col": context.target_col,
+                "input_columns": columns,
+                "data_provenance": {
+                    "dataset_fingerprint": context.eda_summary["dataset_fingerprint"],
+                    "partition_id": context.eda_summary["provenance_id"],
+                },
                 "best_metric": best_metric,
                 "best_value": best_value,
                 "metrics": metrics,
@@ -966,6 +949,7 @@ async def train_stream(
             }
             done_payload = {
                 "status": "DONE",
+                "model_id": state_metadata["model_id"],
                 "metric": best_metric,
                 "value": best_value,
                 "problem_spec": problem_spec,
@@ -993,24 +977,9 @@ async def train_stream(
             )
             completion_payload.update(done_payload)
 
-            # 基线只使用生产模型实际拟合的 train 行；holdout 不进入拟合状态。
-            try:
-                from model_code.mlops_monitor import DataDriftMonitor
-
-                monitor = DataDriftMonitor()
-                transformed_train = feature_executor.transform(context.X_train)
-                baseline_data = monitor.extract_baseline(
-                    transformed_train, features=list(transformed_train.columns)
-                )
-
-                if _persist_completed_run_baseline(
-                    task_id, run_id, baseline_data, monitor
-                ):
-                    logger.info("基线数据已保存 task_id=%s run_id=%s", task_id, run_id)
-                else:
-                    logger.info("跳过失效运行基线 task_id=%s run_id=%s", task_id, run_id)
-            except Exception as e:
-                logger.warning("保存基线数据失败 task_id=%s error_type=%s", task_id, type(e).__name__)
+            workflow_monitoring.publish_baseline(
+                SAVED_DIR, state_metadata["model_id"], run_id, context.X_train, columns
+            )
 
         except StaleWorkflowRun:
             logger.warning("忽略失效工作流运行 task_id=%s run_id=%s", task_id, run_id)
@@ -1148,11 +1117,14 @@ async def predict_online(req: PredictRequest):
 
         # 3. 共享推理：executor 仅 transform（绝不重新 fit）、无二次 get_dummies、
         #    标签反变换为原始标签、概率为预测类别的概率
-        result = predict_with_artifact(artifact, [req.features])[0]
+        result = predict_checked(artifact, [req.features])[0]
+        identity = workflow_monitoring.model_id(model_version)
+        append_predictions(identity, [req.features], artifact=artifact)
 
         return {
             "status": "success",
             "model_version": model_version,
+            "model_id": identity,
             "prediction": result["prediction"],
             "probability": result["probability"],
             "encoded_prediction": result["encoded_prediction"],

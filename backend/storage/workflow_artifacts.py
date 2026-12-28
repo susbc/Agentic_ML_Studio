@@ -123,6 +123,11 @@ def inspect_artifact_identity(path: Path) -> ArtifactIdentity:
         artifact = joblib.load(path)
     except Exception:
         return INVALID_ARTIFACT
+    return artifact_identity(artifact)
+
+
+def artifact_identity(artifact: Any) -> ArtifactIdentity:
+    """Classify a loaded artifact without retaining its estimator."""
     if not isinstance(artifact, dict):
         return INVALID_ARTIFACT
     if "run_id" not in artifact:
@@ -163,7 +168,7 @@ def _identity_from_payload(payload: Any) -> Optional[ArtifactIdentity]:
     if not isinstance(payload, dict):
         return None
     kind = payload.get("kind")
-    if kind in {"absent", "invalid", "legacy"}:
+    if kind in ("absent", "invalid", "legacy"):
         return ArtifactIdentity(kind)
     run_id = payload.get("run_id")
     if kind == "run_owned" and isinstance(run_id, str) and run_id:
@@ -345,18 +350,30 @@ def _paths_from_journal(
     task_id: str,
     journal: Dict[str, Any],
 ) -> Optional[WorkflowArtifactPaths]:
+    version = journal.get("schema_version")
+    run_id = journal.get("new_run_id")
     if (
-        journal.get("schema_version")
-        not in {LEGACY_TRANSACTION_SCHEMA_VERSION, TRANSACTION_SCHEMA_VERSION}
+        type(version) is not int
+        or version not in {LEGACY_TRANSACTION_SCHEMA_VERSION, TRANSACTION_SCHEMA_VERSION}
         or journal.get("task_id") != task_id
-        or not isinstance(journal.get("new_run_id"), str)
+        or not isinstance(run_id, str)
+        or not run_id
+        or any(separator in run_id for separator in ("/", "\\", "\x00"))
     ):
+        return None
+    if version == TRANSACTION_SCHEMA_VERSION and (
+        journal.get("stage") not in ("prepared", "backup_ready", "published", "state_committed")
+        or _identity_from_payload(journal.get("old_artifact_identity")) is None
+    ):
+        return None
+    previous = journal.get("previous_completed_state")
+    if isinstance(previous, dict) and previous.get("task_id", task_id) != task_id:
         return None
     expected = workflow_transaction_paths(
         artifact,
         state,
         task_id,
-        journal["new_run_id"],
+        run_id,
     )
     if (
         journal.get("artifact_name") != expected.artifact.name
@@ -395,7 +412,7 @@ def _reconcile_v1_transaction(
 ) -> bool:
     """Conservatively reconcile the checksum-less journal written by b8bfeab."""
     stage = journal.get("stage")
-    if stage not in {"prepared", "backed_up", "published"}:
+    if stage not in ("prepared", "backed_up", "published"):
         return False
 
     old_run_id = journal.get("old_run_id")
@@ -440,7 +457,10 @@ def _reconcile_v1_transaction(
     return True
 
 
-def reconcile_workflow_artifact_paths(artifact: Path, state_path: Path, task_id: str) -> bool:
+def reconcile_workflow_artifact_paths(
+    artifact: Path, state_path: Path, task_id: str, *,
+    identity_reader: Callable[[Path], ArtifactIdentity] | None = None,
+) -> bool:
     """Recover one interrupted publication and report canonical visibility."""
     journal_path = workflow_journal_path(artifact)
     with artifact_transaction_lock:
@@ -452,6 +472,8 @@ def reconcile_workflow_artifact_paths(artifact: Path, state_path: Path, task_id:
                 return False
             canonical_identity = inspect_artifact_identity(paths.artifact)
             state = _read_json(paths.state)
+            if state and state.get("task_id", task_id) != task_id:
+                return False
             state_run_id = state.get("run_id") if state else None
             committed = (
                 canonical_identity.kind == "run_owned"
@@ -497,7 +519,12 @@ def reconcile_workflow_artifact_paths(artifact: Path, state_path: Path, task_id:
                     _mark_interrupted_first_run(paths, journal)
                 cleanup_artifact_transaction(paths)
 
-        canonical_identity = inspect_artifact_identity(artifact)
+        # A registry scan may reuse the identity of an unchanged file. Recovery
+        # always reopens the canonical artifact, and state is checked on every scan.
+        canonical_identity = (
+            identity_reader(artifact) if identity_reader is not None and journal is None
+            else inspect_artifact_identity(artifact)
+        )
         if canonical_identity.kind in {"absent", "invalid"}:
             return False
         # Artifacts without a run id predate transactional workflow publication.
@@ -505,16 +532,19 @@ def reconcile_workflow_artifact_paths(artifact: Path, state_path: Path, task_id:
             return True
         state = _read_json(state_path)
         completed_state = committed_completed_state(state)
-        if completed_state is None:
+        if completed_state is None or completed_state.get("task_id", task_id) != task_id:
             return False
         return completed_state.get("run_id") == canonical_identity.run_id
 
 
-def reconcile_workflow_artifact(project_root: Path, task_id: str) -> bool:
+def reconcile_workflow_artifact(
+    project_root: Path, task_id: str, *, identity_reader: Callable[[Path], ArtifactIdentity] | None = None,
+) -> bool:
     return reconcile_workflow_artifact_paths(
         workflow_artifact_path(project_root, task_id),
         workflow_state_path(project_root, task_id),
         task_id,
+        identity_reader=identity_reader,
     )
 
 
@@ -524,7 +554,8 @@ def _task_id_from_artifact_name(name: str) -> Optional[str]:
     return name[len("model_") : -len(".pkl")]
 
 
-def iter_visible_workflow_artifact_paths(saved: Path, output: Path) -> Iterable[Path]:
+def workflow_artifact_candidates(saved: Path) -> list[tuple[str, Path]]:
+    """Include pending publications, even if the canonical file is missing."""
     if not saved.is_dir():
         return []
     task_ids = {
@@ -537,9 +568,12 @@ def iter_visible_workflow_artifact_paths(saved: Path, output: Path) -> Iterable[
         task_id = _task_id_from_artifact_name(artifact_name)
         if task_id is not None:
             task_ids.add(task_id)
+    return [(task_id, saved / f"model_{task_id}.pkl") for task_id in sorted(task_ids)]
+
+
+def iter_visible_workflow_artifact_paths(saved: Path, output: Path) -> Iterable[Path]:
     visible = []
-    for task_id in sorted(task_ids):
-        artifact = saved / f"model_{task_id}.pkl"
+    for task_id, artifact in workflow_artifact_candidates(saved):
         state = output / task_id / WORKFLOW_STATE_FILENAME
         if reconcile_workflow_artifact_paths(artifact, state, task_id) and artifact.is_file():
             visible.append(artifact)

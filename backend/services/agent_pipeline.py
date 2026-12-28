@@ -15,6 +15,7 @@ import optuna
 import pandas as pd
 from pydantic import BaseModel
 
+from backend.services import workflow_monitoring
 from backend.services.workflow_training import (
     WorkflowTrainingContext,
     _agent_visible_eda,
@@ -473,10 +474,11 @@ def run_agent_pipeline(
         on_trial=on_trial,
         on_evaluation=on_evaluation,
     )
+    artifact["input_columns"] = workflow_monitoring.input_columns(train_features, execution_strategy)
     result = {
         "task_id": task_id,
         "dataset_id": dataset_id,
-        "model_id": f"workflow:model_{task_id}",
+        "model_id": workflow_monitoring.model_id(task_id),
         "target_col": target_col,
         "problem_spec": artifact["problem_spec"],
         "best_metric": artifact["best_metric"],
@@ -507,4 +509,7 @@ def run_agent_pipeline(
         metrics_evaluation=artifact["metrics_evaluation"],
     )
     _publish_result(task_id, run_id, artifact, result, check_current)
+    workflow_monitoring.publish_baseline(
+        ARTIFACT_ROOT / "saved", result["model_id"], run_id, train_features, artifact["input_columns"]
+    )
     return result

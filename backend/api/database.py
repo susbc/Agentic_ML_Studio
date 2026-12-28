@@ -304,6 +304,25 @@ def get_connector(connection_id: str) -> DatabaseConnector:
     return _connector_for(_require_connection(_manager(), connection_id))
 
 
+def connection_target_id(config: dict) -> Optional[str]:
+    """编辑连接可保留原 ID。仅比较实际数据源参数，不读取密码或展示名称。"""
+    if not isinstance(config, dict):
+        return None
+    target = {key: config.get(key) for key in ("db_type", "host", "port", "database", "user", "extra_params")}
+    return hashlib.sha256(json.dumps(target, sort_keys=True).encode()).hexdigest()
+
+
+def connection_target_ids() -> dict[str, Optional[str]]:
+    """批量读取已保存连接的目标标识，无需解密凭证或建立连接。"""
+    connections = _manager().connections
+    if not isinstance(connections, dict):
+        return {}
+    return {
+        key: connection_target_id(raw.get("config"))
+        for key, raw in connections.items() if isinstance(raw, dict)
+    }
+
+
 def _is_readonly_sql(sql: str) -> bool:
     normalized = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
     normalized = re.sub(r"--.*?$", " ", normalized, flags=re.MULTILINE).strip().rstrip(";").strip()

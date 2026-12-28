@@ -19,6 +19,7 @@ export function useDatabaseTableSource() {
   const importLimit = ref(1000)
   const loadingConnections = ref(false)
   const loadingTables = ref(false)
+  let tableRequest = 0
 
   const canImportTable = computed(() => Boolean(connectionId.value && tableName.value))
 
@@ -40,18 +41,21 @@ export function useDatabaseTableSource() {
   }
 
   async function loadTableOptions(): Promise<string | null> {
+    const request = ++tableRequest
+    const connection = connectionId.value
     tableOptions.value = []
     tableName.value = ''
-    if (!connectionId.value) return null
-    loadingTables.value = true
+    loadingTables.value = Boolean(connection)
+    if (!connection) return null
     try {
-      const schema = await databaseApi.getSchema(connectionId.value, 1)
-      tableOptions.value = schema.tables.map((table) => table.name)
+      const schema = await databaseApi.getSchema(connection, 1)
+      if (request === tableRequest) tableOptions.value = schema.tables.map((table) => table.name)
       return null
     } catch (error) {
+      if (request !== tableRequest) return null
       return error instanceof Error ? error.message : '数据表列表加载失败'
     } finally {
-      loadingTables.value = false
+      if (request === tableRequest) loadingTables.value = false
     }
   }
 

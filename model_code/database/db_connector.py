@@ -4,9 +4,12 @@
 提供统一的数据库连接接口，支持 MySQL、PostgreSQL、SQLite、SQL Server
 """
 
-from sqlalchemy import create_engine, text
+from datetime import datetime
+
+from sqlalchemy import Date, DateTime, String, cast, column, create_engine, func, inspect, select, table, text
 from sqlalchemy.engine import URL
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
+from sqlalchemy.sql.selectable import TableClause
 from typing import Optional, Dict, Any, List
 import pandas as pd
 import logging
@@ -261,12 +264,7 @@ class DatabaseConnector:
             logger.error(f"查询执行失败：{str(e)}")
             return pd.DataFrame()
 
-    def _quote_identifier(self, identifier: str) -> str:
-        """
-        安全引用表名/列名。
-
-        只允许常见的 schema.table / column 标识符格式，避免用户输入拼入 SQL。
-        """
+    def _check_identifier(self, identifier: str) -> None:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?", identifier):
             raise ValueError(f"无效的 SQL 标识符：{identifier}")
 
@@ -274,6 +272,9 @@ class DatabaseConnector:
             if not self.connect():
                 raise RuntimeError("数据库连接失败")
 
+    def _quote_identifier(self, identifier: str) -> str:
+        """只允许常见的 schema.table / column 标识符格式，按数据库方言安全引用。"""
+        self._check_identifier(identifier)
         preparer = self.engine.dialect.identifier_preparer
         return ".".join(preparer.quote(part) for part in identifier.split("."))
     
@@ -299,6 +300,48 @@ class DatabaseConnector:
             sql = f"SELECT * FROM {safe_table} LIMIT {safe_limit}"  # nosec B608
         
         return self.query(sql)
+
+    def _monitor_table(self, table_name: str, time_column: Optional[str]) -> TableClause:
+        """每次巡检都重新核对表结构，防止绑定后删列或改类型导致窗口失效。"""
+        self._check_identifier(table_name)
+        schema, _, name = table_name.rpartition(".")
+        try:
+            fields = inspect(self.engine).get_columns(name, schema=schema or None)
+        except NoSuchTableError as exc:
+            raise LookupError("未找到数据表") from exc
+
+        # 只使用数据库反射出的列名构造表达式，保留中文名和保留字的正确引用。
+        columns = [column(field["name"], field["type"]) for field in fields]
+        source = table(name, *columns, schema=schema or None)
+        if time_column is not None:
+            if time_column not in source.c:
+                raise ValueError("未找到指定的巡检时间列")
+            if not isinstance(source.c[time_column].type, (Date, DateTime, String)):
+                raise ValueError("巡检时间列必须为日期、日期时间或时间文本")
+        return source
+
+    def validate_monitor_source(self, table: str, time_column: Optional[str]) -> None:
+        """绑定前校验巡检表及可选时间列，连接和元数据读取失败直接传给调用方。"""
+        self._monitor_table(table, time_column)
+
+    def read_monitor_window(
+        self, table: str, *, time_column: Optional[str], start: datetime, end: datetime, limit: int
+    ) -> pd.DataFrame:
+        """在数据库内筛选闭区间并按时间倒序限量，区分查询失败和空窗口。"""
+        source = self._monitor_table(table, time_column)
+        query = select("*").select_from(source)
+        if time_column is not None:
+            stamp = source.c[time_column]
+            if self.engine.dialect.name == "sqlite":
+                # SQLite 用文本保存时间。统一比较 ISO 的 T 和空格分隔形式，忽略无效时间。
+                stamp = func.julianday(stamp)
+                start, end = func.julianday(start.isoformat()), func.julianday(end.isoformat())
+            elif isinstance(stamp.type, String):
+                stamp = cast(stamp, DateTime)
+            query = query.where(stamp.between(start, end)).order_by(stamp.desc())
+
+        # 普通预览的 query() 会把 SQL 错误转换成空表，巡检必须让上层记录数据源故障。
+        return pd.read_sql_query(query.limit(max(1, min(int(limit), 100000))), self.engine)
 
     def count_table(self, table: str) -> int:
         """安全统计表行数。"""

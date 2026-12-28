@@ -121,7 +121,9 @@ async def lifespan(app: FastAPI):
         print("\n" + "=" * 60)
         print("🛑 正在关闭 MLOps 后台监控任务...")
         print("=" * 60)
-        stop_scheduler()
+        stopped = stop_scheduler()
+        if stopped is not None:
+            await stopped
 
 
 app = FastAPI(
